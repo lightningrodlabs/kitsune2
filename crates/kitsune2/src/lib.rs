@@ -43,6 +43,7 @@ use kitsune2_transport_iroh::IrohTransportFactory;
 /// - `space_secret` - The default space secret is [factories::CoreSpaceSecretFactory],
 ///   which derives the access module's key material from a configured
 ///   per-space secret, defaulting to the space id.
+#[cfg(feature = "transport-iroh")]
 pub fn default_builder() -> Builder {
     Builder {
         config: Config::default(),
