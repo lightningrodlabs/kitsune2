@@ -2805,6 +2805,7 @@ dependencies = [
  "kitsune2_test_utils",
  "prost",
  "rand_core 0.6.4",
+ "reticulum",
  "reticulum-rs-transport",
  "schemars",
  "serde",
@@ -4312,6 +4313,38 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
+]
+
+[[package]]
+name = "reticulum"
+version = "0.1.0"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/Reticulum-rs?branch=main#bd885f42f34d9c8f4fc132fed91e9dca4e211fe4"
+dependencies = [
+ "log",
+ "rand_core 0.6.4",
+ "reticulum-core",
+ "rmp",
+ "serde",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "reticulum-core"
+version = "0.1.0"
+source = "git+https://github.com/BeechatNetworkSystemsLtd/Reticulum-rs?branch=main#bd885f42f34d9c8f4fc132fed91e9dca4e211fe4"
+dependencies = [
+ "aes",
+ "cbc",
+ "crypto-common 0.1.7",
+ "ed25519-dalek 2.1.1",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "log",
+ "rand_core 0.6.4",
+ "rmp",
+ "sha2 0.10.9",
+ "x25519-dalek",
 ]
 
 [[package]]
