@@ -2560,6 +2560,8 @@ dependencies = [
  "kitsune2_transport_iroh",
  "kitsune2_transport_reticulum",
  "rand 0.10.2",
+ "rand_core 0.6.4",
+ "reticulum-rs-transport",
  "schemars",
  "serde",
  "serde_json",
@@ -2797,6 +2799,7 @@ name = "kitsune2_transport_reticulum"
 version = "0.6.0-dev.2"
 dependencies = [
  "bytes",
+ "flate2",
  "kitsune2_api",
  "kitsune2_core",
  "kitsune2_test_utils",
@@ -2807,7 +2810,6 @@ dependencies = [
  "serde",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "url",
 ]
 
