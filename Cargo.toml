@@ -174,4 +174,4 @@ rand_chacha = "0.10"
 jsonschema = "0.55"
 
 [patch.crates-io]
-reticulum-rs-transport = { git = "https://github.com/lightningrodlabs/LXMF-rs", branch = "bump-rusqlite-0.37" }
+reticulum-rs-transport = { git = "https://github.com/lightningrodlabs/LXMF-rs", branch = "udp-multicast" }
