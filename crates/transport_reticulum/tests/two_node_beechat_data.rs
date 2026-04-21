@@ -118,6 +118,7 @@ fn make_config(
         // of cycles.
         announce_interval_s: 1,
         link_idle_timeout_s: 60,
+        chunk_reassembly_timeout_s: 30,
         beechat: Default::default(),
     }
 }
