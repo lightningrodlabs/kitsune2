@@ -4423,7 +4423,6 @@ dependencies = [
 [[package]]
 name = "reticulum"
 version = "0.1.0"
-source = "git+https://github.com/lightningrodlabs/Reticulum-rs?rev=8ff571f#8ff571f353847cfd7e77ee3e4d064f8da0837ed5"
 dependencies = [
  "aes",
  "cbc",
