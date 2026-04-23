@@ -4423,6 +4423,7 @@ dependencies = [
 [[package]]
 name = "reticulum"
 version = "0.1.0"
+source = "git+https://github.com/lightningrodlabs/Reticulum-rs?branch=udp-multicast#0570ad2980ff4a3403bf0fd34a1f86032a802b5e"
 dependencies = [
  "aes",
  "cbc",
