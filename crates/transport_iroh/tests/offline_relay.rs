@@ -68,9 +68,12 @@ async fn peer_url_announced_when_relay_unreachable() {
     .expect("peer URL should be announced without a relay connection");
 
     let url = handler.current_url.lock().unwrap().clone();
+    // The configured relay names the relay endpoint; the peer URL carries the
+    // relay root that iroh dials it from.
     assert!(
-        url.as_str().starts_with("https://127.0.0.1:9/relay/"),
-        "peer URL should be derived from the configured relay, got {url}"
+        url.as_str().starts_with("https://127.0.0.1:9/")
+            && !url.as_str().starts_with("https://127.0.0.1:9/relay/"),
+        "peer URL should be derived from the configured relay root, got {url}"
     );
 }
 

@@ -87,6 +87,25 @@ pub(super) fn relays_match(a: &RelayUrl, b: &RelayUrl) -> bool {
     }
 }
 
+/// Parse a relay URL into the form iroh dials.
+///
+/// iroh treats a relay URL as the relay's root (or a path prefix) and joins
+/// `relay` onto it to reach the relay endpoint. Configurations and peer URLs
+/// can also name the endpoint itself (`https://host/relay`), so a final
+/// `relay` path segment is dropped and both forms reach the same endpoint.
+/// Repeated trailing slashes are collapsed to one.
+pub(super) fn parse_relay_url(s: &str) -> K2Result<RelayUrl> {
+    let mut url = ::url::Url::parse(s)
+        .map_err(|err| K2Error::other_src("Invalid relay URL", err))?;
+    if !url.cannot_be_a_base() {
+        let path = url.path().trim_end_matches('/');
+        let prefix = path.strip_suffix("/relay").unwrap_or(path);
+        let prefix = format!("{prefix}/");
+        url.set_path(&prefix);
+    }
+    Ok(RelayUrl::from(url))
+}
+
 /// Extract the relay URL from a kitsune2 peer URL.
 ///
 /// Everything before the last path segment is the relay URL.
@@ -95,9 +114,7 @@ pub(super) fn relay_url_from_peer_url(url: &Url) -> K2Result<RelayUrl> {
     let last_slash = s
         .rfind('/')
         .ok_or_else(|| K2Error::other("url has no path"))?;
-    let relay_url_str = format!("{}/", &s[..last_slash]);
-    RelayUrl::from_str(&relay_url_str)
-        .map_err(|err| K2Error::other_src("invalid relay url", err))
+    parse_relay_url(&format!("{}/", &s[..last_slash]))
 }
 
 /// Reconstruct an iroh EndpointAddr from a kitsune2 peer URL.
@@ -173,14 +190,23 @@ pub(super) fn per_space_relay(
 
 /// Whether this relay is the one the transport connected to itself.
 ///
-/// A trailing slash is not a difference. With no relay of our own, nothing is
-/// ours, so anything a space names is its own.
+/// A trailing slash is not a difference, and neither is naming the relay
+/// endpoint (`.../relay`) instead of the relay root. With no relay of our own,
+/// nothing is ours, so anything a space names is its own.
 pub(super) fn is_transport_own_relay(
     relay_url: &str,
     transport_relay_url: Option<&str>,
 ) -> bool {
     transport_relay_url.is_some_and(|transport_relay_url| {
-        relay_url.trim_end_matches('/')
-            == transport_relay_url.trim_end_matches('/')
+        match (
+            parse_relay_url(relay_url),
+            parse_relay_url(transport_relay_url),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => {
+                relay_url.trim_end_matches('/')
+                    == transport_relay_url.trim_end_matches('/')
+            }
+        }
     })
 }

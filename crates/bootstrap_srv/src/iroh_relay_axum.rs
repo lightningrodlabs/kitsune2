@@ -715,7 +715,7 @@ mod tests {
         });
 
         // Create relay URL pointing to our axum server
-        let relay_url = format!("http://{}/relay", addr);
+        let relay_url = format!("http://{}", addr);
         let relay_url: RelayUrl = relay_url.parse()?;
 
         let tls_client_config = CaTlsConfig::default()
@@ -845,7 +845,7 @@ mod tests {
             axum::serve(listener, app).await.expect("server error");
         });
 
-        let relay_url = format!("http://{}/relay", addr);
+        let relay_url = format!("http://{}", addr);
         let relay_url: RelayUrl = relay_url.parse()?;
 
         let tls_client_config = CaTlsConfig::default()

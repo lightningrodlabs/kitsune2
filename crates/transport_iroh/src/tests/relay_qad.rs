@@ -6,6 +6,7 @@
 //! on loopback, so these tests assert the relay config instead.
 
 use super::*;
+use std::str::FromStr;
 
 #[test]
 fn relay_config_keeps_qad_enabled_with_and_without_token() {
