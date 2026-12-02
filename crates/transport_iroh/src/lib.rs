@@ -553,6 +553,14 @@ impl IrohTransport {
             .max_idle_timeout(Some(
                 Duration::from_secs(60).try_into().map_err(K2Error::other)?,
             ))
+            // Send one datagram per system call. On some systems a
+            // segmented send (UDP GSO) does not reach the wire, and iroh
+            // 1.5.0 keeps batching after that, so a direct path goes silent
+            // in one direction under load and is abandoned again and again.
+            // Remove this when the iroh in use contains
+            // n0-computer/iroh#4645 and n0-computer/iroh#4647 and
+            // n0-computer/iroh#4708 are closed.
+            .enable_segmentation_offload(false)
             .build();
         builder = builder.transport_config(transport_config);
 
