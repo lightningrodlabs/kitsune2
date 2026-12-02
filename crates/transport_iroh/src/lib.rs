@@ -213,7 +213,6 @@ use iroh::{
 use kitsune2_api::*;
 use std::{
     collections::HashMap,
-    str::FromStr,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant, SystemTime},
 };
@@ -540,10 +539,7 @@ impl IrohTransport {
                 Endpoint::builder(Minimal)
                     .relay_mode(RelayMode::Custom(RelayMap::empty()))
             } else {
-                let relay_url =
-                    RelayUrl::from_str(relay_url).map_err(|err| {
-                        K2Error::other_src("Invalid relay URL", err)
-                    })?;
+                let relay_url = url::parse_relay_url(relay_url)?;
                 let relay_map = RelayMap::from_iter([relay_url]);
                 Endpoint::builder(Minimal)
                     .relay_mode(RelayMode::Custom(relay_map))
@@ -613,8 +609,7 @@ impl IrohTransport {
                 })?;
             server_url.set_path("/");
 
-            let relay_url = RelayUrl::from_str(relay_url_str)
-                .map_err(|err| K2Error::other_src("Invalid relay URL", err))?;
+            let relay_url = url::parse_relay_url(relay_url_str)?;
 
             let params = Arc::new(RelayAuthParams {
                 server_url,
@@ -749,8 +744,7 @@ impl IrohTransport {
         local_url: &Arc<RwLock<Option<Url>>>,
         relay_url_str: &str,
     ) -> K2Result<()> {
-        let relay_url = RelayUrl::from_str(relay_url_str)
-            .map_err(|err| K2Error::other_src("Invalid relay URL", err))?;
+        let relay_url = url::parse_relay_url(relay_url_str)?;
         let url = canonicalize_relay_url(
             &relay_url,
             Self::local_endpoint_id(endpoint)?,
@@ -1220,8 +1214,7 @@ impl IrohTransport {
             format!("{relay_url}/")
         };
 
-        let relay_url_parsed = RelayUrl::from_str(&relay_url_str)
-            .map_err(|err| K2Error::other_src("Invalid relay URL", err))?;
+        let relay_url_parsed = url::parse_relay_url(&relay_url_str)?;
 
         let (auth_params, token) = if let Some(auth_bytes) = auth_material {
             let mut server_url =

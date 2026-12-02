@@ -2,7 +2,7 @@ use crate::IrohTransport;
 use crate::url::endpoint_from_url;
 use crate::url::{
     SpaceRelay, canonicalize_relay_url, get_url_with_first_relay,
-    is_transport_own_relay, per_space_relay, relays_match,
+    is_transport_own_relay, parse_relay_url, per_space_relay, relays_match,
 };
 use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use kitsune2_api::{Id, SpaceId, Url};
@@ -220,23 +220,87 @@ fn canonicalize_relay_url_preserves_path() {
 
 #[test]
 fn endpoint_from_url_extracts_relay_with_path() {
-    // When the peer URL includes a relay path, endpoint_from_url
+    // When the peer URL includes a relay path prefix, endpoint_from_url
     // reconstructs the full relay URL (with path) directly.
     let endpoint_id = test_endpoint_id();
     let url =
-        Url::from_str(format!("https://example.com:443/relay/{endpoint_id}"))
+        Url::from_str(format!("https://example.com:443/prefix/{endpoint_id}"))
             .unwrap();
     let result = endpoint_from_url(&url).unwrap();
     let expected_relay =
-        RelayUrl::from_str("https://example.com:443/relay/").unwrap();
+        RelayUrl::from_str("https://example.com:443/prefix/").unwrap();
     let actual_transport_addr = result.addrs.iter().next().unwrap();
     assert!(
         matches!(
             actual_transport_addr,
             TransportAddr::Relay(r) if *r == expected_relay
         ),
-        "expected relay with /relay/ path but got {actual_transport_addr:?}"
+        "expected relay with /prefix/ path but got {actual_transport_addr:?}"
     );
+}
+
+#[test]
+fn endpoint_from_url_drops_relay_endpoint_segment() {
+    // A peer URL announced by a node configured with the relay endpoint
+    // (`.../relay`) resolves to the relay's root, which iroh dials as
+    // `.../relay`.
+    let endpoint_id = test_endpoint_id();
+    let url =
+        Url::from_str(format!("https://example.com:443/relay/{endpoint_id}"))
+            .unwrap();
+    let result = endpoint_from_url(&url).unwrap();
+    let expected_relay =
+        RelayUrl::from_str("https://example.com:443/").unwrap();
+    let actual_transport_addr = result.addrs.iter().next().unwrap();
+    assert!(
+        matches!(
+            actual_transport_addr,
+            TransportAddr::Relay(r) if *r == expected_relay
+        ),
+        "expected the relay root but got {actual_transport_addr:?}"
+    );
+}
+
+#[test]
+fn parse_relay_url_drops_relay_endpoint_segment() {
+    for configured in [
+        "http://127.0.0.1:4433/relay",
+        "http://127.0.0.1:4433/relay/",
+    ] {
+        assert_eq!(
+            parse_relay_url(configured).unwrap(),
+            RelayUrl::from_str("http://127.0.0.1:4433/").unwrap(),
+            "{configured}"
+        );
+    }
+    assert_eq!(
+        parse_relay_url("https://example.com/prefix/relay").unwrap(),
+        RelayUrl::from_str("https://example.com/prefix/").unwrap(),
+    );
+}
+
+#[test]
+fn parse_relay_url_keeps_other_urls() {
+    for (configured, expected) in [
+        (
+            "https://bootstrap-relay.moss.social./",
+            "https://bootstrap-relay.moss.social./",
+        ),
+        ("https://example.com", "https://example.com/"),
+        ("https://example.com/prefix", "https://example.com/prefix/"),
+        ("https://example.com/relays/", "https://example.com/relays/"),
+    ] {
+        assert_eq!(
+            parse_relay_url(configured).unwrap(),
+            RelayUrl::from_str(expected).unwrap(),
+            "{configured}"
+        );
+    }
+}
+
+#[test]
+fn parse_relay_url_rejects_invalid_url() {
+    assert!(parse_relay_url("not a url").is_err());
 }
 
 #[test]
@@ -259,9 +323,10 @@ fn endpoint_from_url_roundtrip_without_path() {
 
 #[test]
 fn endpoint_from_url_roundtrip_with_path() {
-    // Relays with a path roundtrip correctly since the path is preserved
+    // Relays with a path prefix roundtrip correctly since the path is preserved
     let relay_url =
-        RelayUrl::from_str("http://bootstrap.example.com:4433/relay/").unwrap();
+        RelayUrl::from_str("http://bootstrap.example.com:4433/prefix/")
+            .unwrap();
     let endpoint_id = test_endpoint_id();
     let peer_url = canonicalize_relay_url(&relay_url, endpoint_id).unwrap();
     let result = endpoint_from_url(&peer_url).unwrap();
@@ -282,8 +347,7 @@ fn space(name: &[u8]) -> SpaceId {
 #[test]
 fn own_url_for_preflight_matches_space_relay() {
     let eid = test_endpoint_id();
-    let relay =
-        RelayUrl::from_str("https://space-relay.com:443/relay/").unwrap();
+    let relay = parse_relay_url("https://space-relay.com:443/relay/").unwrap();
     let our_space_url =
         Url::from_str(format!("https://space-relay.com:443/relay/{eid}"))
             .unwrap();
@@ -357,8 +421,7 @@ fn own_url_for_preflight_unknown_relay_falls_back_to_global() {
 #[test]
 fn own_url_for_preflight_prefers_space_relay_over_global_fallback() {
     let eid = test_endpoint_id();
-    let relay =
-        RelayUrl::from_str("https://space-relay.com:443/relay/").unwrap();
+    let relay = parse_relay_url("https://space-relay.com:443/relay/").unwrap();
     let our_space_url =
         Url::from_str(format!("https://space-relay.com:443/relay/{eid}"))
             .unwrap();
@@ -656,4 +719,20 @@ fn is_transport_own_relay_ignores_trailing_slashes() {
 #[test]
 fn is_transport_own_relay_is_false_without_a_transport_relay() {
     assert!(!is_transport_own_relay("https://relay.example", None));
+}
+
+#[test]
+fn transport_own_relay_matches_relay_endpoint_form() {
+    assert!(is_transport_own_relay(
+        "http://127.0.0.1:4433/",
+        Some("http://127.0.0.1:4433/relay"),
+    ));
+    assert!(is_transport_own_relay(
+        "http://127.0.0.1:4433/relay/",
+        Some("http://127.0.0.1:4433"),
+    ));
+    assert!(!is_transport_own_relay(
+        "http://127.0.0.1:4433/",
+        Some("http://127.0.0.1:4434/relay"),
+    ));
 }
