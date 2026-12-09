@@ -44,9 +44,22 @@ use tracing::{debug, info, trace, warn};
 /// so missing by one tick is immaterial.
 const CHUNK_SWEEPER_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Maps an inbound `LinkId` → `(peer_url, space_id)` so the data
-/// router can find the right `PeerState` without iterating every peer.
-pub(crate) type LinkRegistry = Arc<RwLock<HashMap<LinkId, (Url, SpaceId)>>>;
+/// One registered link: the peer and space it belongs to, plus the
+/// link itself so the data router can check its identity proof and
+/// close it.
+#[derive(Clone, Debug)]
+pub(crate) struct RegisteredLink {
+    /// URL of the peer the link belongs to.
+    pub peer_url: Url,
+    /// Space the link belongs to.
+    pub space_id: SpaceId,
+    /// The link.
+    pub link: DynLink,
+}
+
+/// Maps a `LinkId` → [`RegisteredLink`] so the data router can find
+/// the right `PeerState` without iterating every peer.
+pub(crate) type LinkRegistry = Arc<RwLock<HashMap<LinkId, RegisteredLink>>>;
 
 /// Shared state accessed by both router tasks plus `TxImp::send`.
 #[derive(Clone, Debug)]
@@ -117,7 +130,7 @@ impl RouterState {
         self.link_registry
             .write()
             .expect("poisoned")
-            .retain(|_, (_, s)| s != space_id);
+            .retain(|_, entry| &entry.space_id != space_id);
     }
 }
 
@@ -195,11 +208,14 @@ async fn route_new_link(
     let link_count = peer_state.link_count();
 
     // Index the link so the data router can find (peer, space) fast.
-    state
-        .link_registry
-        .write()
-        .expect("poisoned")
-        .insert(link.id(), (peer_url.clone(), space_id.clone()));
+    state.link_registry.write().expect("poison").insert(
+        link.id(),
+        RegisteredLink {
+            peer_url: peer_url.clone(),
+            space_id: space_id.clone(),
+            link: link.clone(),
+        },
+    );
 
     info!(
         %peer_url,
@@ -319,7 +335,8 @@ pub(crate) async fn start_preflight(
 /// task flipped the final bit of `PreflightState`.
 ///
 /// Dispatched under `peer_url`, which at the Preflight-arm call site
-/// is the *main* URL after re-keying; at the `start_preflight` call
+/// is the *main* URL (proven, or after re-keying on links without a
+/// proven identity); at the `start_preflight` call
 /// site, re-keying has not happened yet (the remote preflight is what
 /// triggers it), so `peer_url` is still the ephemeral URL — but in
 /// that path nothing is queued yet anyway (the queue is only written
@@ -488,7 +505,7 @@ async fn route_data(
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    let (peer_url, _space_id) = match peer_entry {
+    let entry = match peer_entry {
         Some(entry) => entry,
         None => {
             let reg = state.link_registry.read().expect("poisoned");
@@ -501,6 +518,7 @@ async fn route_data(
             return Ok(());
         }
     };
+    let peer_url = entry.peer_url.clone();
 
     let peer_state = {
         let states = state.peer_states.read().expect("poisoned");
@@ -523,59 +541,31 @@ async fn route_data(
             sender_main_identity,
             payload,
         } => {
-            // rns exposes the remote's *ephemeral* per-link identity,
-            // not their main identity. When the links router inserts
-            // the link into the registry + PeerState, it has to key
-            // by the ephemeral URL (it's all rns gives us). That URL
-            // doesn't match the `AgentInfoSigned.url` kitsune2 knows
-            // for the peer — so any message keyed by it would be
-            // dropped by the block check.
-            //
-            // The preflight frame carries the sender's main identity
-            // hash for exactly this reason: re-key PeerState +
-            // link_registry under the main URL before dispatching the
-            // preflight up to TxImpHnd.
-            let main_url = match crate::url::identity_hash_to_url(
-                &sender_main_identity,
-            ) {
-                Ok(u) => u,
-                Err(e) => {
-                    warn!(
-                        ?e,
-                        ?peer_url,
-                        "data router: invalid main-identity hash in preflight"
-                    );
+            let main_peer_url = if entry.link.peer_identity_proven() {
+                // The link already proves who the peer is, and the
+                // PeerState is keyed by that identity. The frame's claim
+                // must agree with it.
+                if sender_main_identity != entry.link.peer_identity_hash() {
+                    reject_spoofed_preflight(
+                        link_id,
+                        &entry,
+                        sender_main_identity,
+                        state,
+                        handler,
+                    )
+                    .await;
                     return Ok(());
                 }
-            };
-            let main_peer_url = if main_url == peer_url {
                 peer_url
             } else {
-                debug!(
-                    ephemeral = %peer_url,
-                    main = %main_url,
-                    "data router: re-keying PeerState to main identity URL"
-                );
-                // Move the PeerState entry under the main URL.
-                {
-                    let mut states =
-                        state.peer_states.write().expect("poisoned");
-                    if let Some(existing) = states.remove(&peer_url) {
-                        states.insert(main_url.clone(), existing);
-                    }
+                match rekey_to_unproven_preflight_identity(
+                    &peer_url,
+                    sender_main_identity,
+                    state,
+                ) {
+                    Some(url) => url,
+                    None => return Ok(()),
                 }
-                // Update every link_registry entry that referenced the
-                // ephemeral URL so future data frames arrive under main.
-                {
-                    let mut reg =
-                        state.link_registry.write().expect("poisoned");
-                    for entry in reg.values_mut() {
-                        if entry.0 == peer_url {
-                            entry.0 = main_url.clone();
-                        }
-                    }
-                }
-                main_url
             };
 
             // Re-fetch the PeerState from its (possibly new) key.
@@ -649,6 +639,94 @@ async fn route_data(
     Ok(())
 }
 
+/// Reject a `Preflight` frame whose claimed main identity differs from
+/// the identity the link proves.
+///
+/// kitsune2 grants access by peer URL, so accepting the claim would
+/// let the sender act as the claimed peer. The link is closed and
+/// unregistered. The claimed URL's `PeerState` is not touched.
+async fn reject_spoofed_preflight(
+    link_id: &LinkId,
+    entry: &RegisteredLink,
+    claimed_identity: AddressHash,
+    state: &RouterState,
+    handler: &Arc<TxImpHnd>,
+) {
+    let claimed = identity_hash_to_url(&claimed_identity)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| format!("{claimed_identity:?}"));
+    info!(
+        peer_url = %entry.peer_url,
+        %claimed,
+        ?link_id,
+        "[pf] preflight claims a different identity than the link proves -- closing link"
+    );
+    if let Err(e) = entry.link.close().await {
+        debug!(?e, ?link_id, "closing link after rejected preflight failed");
+    }
+    remove_link(
+        link_id,
+        Some("preflight identity does not match the link identity".into()),
+        state,
+        handler,
+    )
+    .await;
+}
+
+/// Legacy path for links without a proven peer identity (LXMF-rs
+/// backend until it reports `PeerIdentified`): re-key the `PeerState`
+/// and `link_registry` from the link's ephemeral URL to the main
+/// identity the `Preflight` frame claims, without verifying the claim.
+///
+/// Returns the URL to dispatch the preflight under, or `None` if the
+/// claimed identity is not a valid URL.
+fn rekey_to_unproven_preflight_identity(
+    peer_url: &Url,
+    sender_main_identity: AddressHash,
+    state: &RouterState,
+) -> Option<Url> {
+    // rns exposes the remote's *ephemeral* per-link identity, not
+    // their main identity. When the links router inserts the link into
+    // the registry + PeerState, it has to key by the ephemeral URL.
+    // That URL doesn't match the `AgentInfoSigned.url` kitsune2 knows
+    // for the peer, so the preflight frame carries the sender's main
+    // identity hash, and the PeerState is re-keyed under it.
+    let main_url = match identity_hash_to_url(&sender_main_identity) {
+        Ok(u) => u,
+        Err(e) => {
+            warn!(
+                ?e,
+                ?peer_url,
+                "data router: invalid main-identity hash in preflight"
+            );
+            return None;
+        }
+    };
+    if &main_url == peer_url {
+        return Some(main_url);
+    }
+    debug!(
+        ephemeral = %peer_url,
+        main = %main_url,
+        "data router: re-keying PeerState to main identity URL"
+    );
+    {
+        let mut states = state.peer_states.write().expect("poison");
+        if let Some(existing) = states.remove(peer_url) {
+            states.insert(main_url.clone(), existing);
+        }
+    }
+    {
+        let mut reg = state.link_registry.write().expect("poison");
+        for entry in reg.values_mut() {
+            if &entry.peer_url == peer_url {
+                entry.peer_url = main_url.clone();
+            }
+        }
+    }
+    Some(main_url)
+}
+
 /// Deliver a Data-frame payload to the handler, subject to the
 /// preflight-readiness gate. If preflight is not yet Ready for this
 /// peer, buffer the payload so the eventual drain (triggered when the
@@ -720,7 +798,7 @@ pub(crate) async fn remove_link(
         .expect("poisoned")
         .remove(link_id);
     let (peer_url, space_id) = match entry {
-        Some(e) => e,
+        Some(e) => (e.peer_url, e.space_id),
         None => return,
     };
 

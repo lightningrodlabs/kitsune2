@@ -40,6 +40,9 @@ reticulum = { workspace = true, optional = true }
 kitsune2_core = { workspace = true, optional = true }
 kitsune2_test_utils = { workspace = true, optional = true }
 
+[dev-dependencies]
+yaml_serde = { workspace = true }
+
 [features]
 default = ["backend-lxmf"]
 

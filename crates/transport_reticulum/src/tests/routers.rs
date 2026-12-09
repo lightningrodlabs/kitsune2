@@ -128,9 +128,9 @@ async fn links_router_inserts_peer_on_first_inbound_link() {
     // Link registry should have the mapping.
     let reg = state.link_registry.read().unwrap();
     assert_eq!(reg.len(), 1);
-    let (url, sid) = reg.values().next().unwrap();
-    assert_eq!(url, &peer_url);
-    assert_eq!(sid.as_ref(), b"alpha");
+    let entry = reg.values().next().unwrap();
+    assert_eq!(entry.peer_url, peer_url);
+    assert_eq!(entry.space_id.as_ref(), b"alpha");
     drop(reg);
 
     // TxHandler should have received peer_connect, and the preflight
@@ -453,6 +453,165 @@ async fn data_router_flips_preflight_state_to_ready() {
     drop(states);
     let pf = *ps.preflight_state.lock().unwrap();
     assert!(pf.remote_received);
+}
+
+fn preflight_frame(
+    sender_main_identity: AddressHash,
+    body: &'static [u8],
+) -> Bytes {
+    let inner = kitsune2_api::K2Proto {
+        ty: kitsune2_api::K2WireType::Preflight as i32,
+        data: Bytes::from_static(body),
+        space_id: None,
+        module_id: None,
+    }
+    .encode_to_vec();
+    encode_frame(
+        &ReticulumFrame::Preflight {
+            sender_main_identity,
+            payload: Bytes::from(inner),
+        },
+        1024,
+    )
+    .unwrap()
+}
+
+/// On a link with a proven peer identity, a Preflight frame that
+/// claims another peer's main identity is rejected: the link is closed
+/// and unregistered, and the claimed peer's PeerState is untouched.
+#[tokio::test(flavor = "current_thread")]
+async fn data_router_rejects_preflight_claiming_other_identity_on_proven_link()
+{
+    let endpoint = FakeEndpoint::new();
+    let (rec, hnd) = mk_handler();
+    let state = RouterState::new(1024 * 1024, 30, 30);
+    state.register_dest(AddressHash::new([0x77; 16]), space("alpha"));
+
+    let links_rx = endpoint.recv_links().await.unwrap();
+    let _hl = spawn_links_router(
+        links_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+        AddressHash::new([0u8; 16]),
+    );
+    let data_rx = endpoint.recv_resource_data().await.unwrap();
+    let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
+
+    // Peer A (0xaa) is linked and has completed its side of preflight.
+    let link_a = FakeLink::new_proven(0x11, 0xaa, 0x77);
+    endpoint.inject_link(link_a.clone()).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    endpoint
+        .inject_data(
+            link_a.id(),
+            preflight_frame(AddressHash::new([0xaa; 16]), b"from-a"),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let url_a = identity_hash_to_url(&AddressHash::new([0xaa; 16])).unwrap();
+    let url_c = identity_hash_to_url(&AddressHash::new([0xcc; 16])).unwrap();
+    let ps_a = state
+        .peer_states
+        .read()
+        .unwrap()
+        .get(&url_a)
+        .unwrap()
+        .clone();
+    let pf_a = *ps_a.preflight_state.lock().expect("poison");
+
+    // Peer C (0xcc, proven) claims A's identity in its preflight.
+    let link_c = FakeLink::new_proven(0x22, 0xcc, 0x77);
+    endpoint.inject_link(link_c.clone()).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    endpoint
+        .inject_data(
+            link_c.id(),
+            preflight_frame(AddressHash::new([0xaa; 16]), b"from-c"),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    assert!(
+        *link_c.closed.lock().expect("poison"),
+        "C's link should be closed"
+    );
+    assert!(!*link_a.closed.lock().expect("poison"));
+    let reg = state.link_registry.read().expect("poison");
+    assert!(
+        !reg.contains_key(&link_c.id()),
+        "C's link should be unregistered"
+    );
+    assert_eq!(reg.get(&link_a.id()).unwrap().peer_url, url_a);
+    drop(reg);
+
+    let states = state.peer_states.read().expect("poison");
+    let ps_a_after = states.get(&url_a).unwrap().clone();
+    assert!(!states.contains_key(&url_c));
+    drop(states);
+    assert!(
+        Arc::ptr_eq(&ps_a, &ps_a_after),
+        "A's PeerState was replaced"
+    );
+    assert_eq!(*ps_a_after.preflight_state.lock().expect("poison"), pf_a);
+    assert_eq!(ps_a_after.link_count(), 1);
+    assert_eq!(
+        ps_a_after.get_link(&space("alpha")).unwrap().id(),
+        link_a.id()
+    );
+
+    let recvd = rec.recvd.lock().expect("poison").clone();
+    assert_eq!(recvd.len(), 1, "only A's preflight reaches the handler");
+    assert_eq!(recvd[0], (url_a, Bytes::from_static(b"from-a")));
+    let disconnects = rec.peer_disconnects.lock().expect("poison").clone();
+    assert_eq!(disconnects.len(), 1);
+    assert_eq!(disconnects[0].0, url_c);
+}
+
+/// On a link with a proven peer identity, a Preflight frame whose claim
+/// matches the proof is accepted under the proven URL.
+#[tokio::test(flavor = "current_thread")]
+async fn data_router_accepts_matching_preflight_on_proven_link() {
+    let endpoint = FakeEndpoint::new();
+    let (rec, hnd) = mk_handler();
+    let state = RouterState::new(1024 * 1024, 30, 30);
+    state.register_dest(AddressHash::new([0x77; 16]), space("alpha"));
+
+    let links_rx = endpoint.recv_links().await.unwrap();
+    let _hl = spawn_links_router(
+        links_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+        AddressHash::new([0u8; 16]),
+    );
+    let data_rx = endpoint.recv_resource_data().await.unwrap();
+    let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
+
+    let link = FakeLink::new_proven(0x11, 0xaa, 0x77);
+    endpoint.inject_link(link.clone()).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    endpoint
+        .inject_data(
+            link.id(),
+            preflight_frame(AddressHash::new([0xaa; 16]), b"from-a"),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let url_a = identity_hash_to_url(&AddressHash::new([0xaa; 16])).unwrap();
+    assert!(!*link.closed.lock().expect("poison"));
+    let recvd = rec.recvd.lock().expect("poison").clone();
+    assert_eq!(recvd, vec![(url_a.clone(), Bytes::from_static(b"from-a"))]);
+    let ps = state
+        .peer_states
+        .read()
+        .unwrap()
+        .get(&url_a)
+        .unwrap()
+        .clone();
+    assert!(ps.preflight_state.lock().expect("poison").is_ready());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1353,4 +1512,218 @@ async fn dial_in_space_right_after_register_space_succeeds() {
     let b_url = identity_hash_to_url(&b_hash).unwrap();
     let outcome = tx_a.dial(alpha.clone(), b_url).await.unwrap();
     assert_eq!(outcome, kitsune2_api::DialOutcome::Connected);
+}
+
+/// Spoofing tests against the real Beechat stack over localhost TCP.
+#[cfg(feature = "backend-beechat")]
+mod beechat_identity {
+    use super::*;
+    use crate::routers::wait_for_link_active;
+    use crate::{ReticulumInterfaceConfig, ReticulumNode};
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    fn next_port() -> u16 {
+        static COUNTER: AtomicU16 = AtomicU16::new(19_700);
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    }
+
+    async fn node(iface: ReticulumInterfaceConfig) -> Arc<ReticulumNode> {
+        ReticulumNode::from_config(crate::ReticulumTransportConfig {
+            interfaces: vec![iface],
+            connect_timeout_s: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Wait until `node` hears an announce from identity `from`.
+    async fn learn_identity(
+        rx: &mut tokio::sync::broadcast::Receiver<
+            crate::destination::AnnounceInfo,
+        >,
+        from: AddressHash,
+    ) -> crate::types::Identity {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(info) = rx.recv().await
+                    && info.identity.address_hash == from
+                {
+                    return info.identity;
+                }
+            }
+        })
+        .await
+        .expect("announce from B")
+    }
+
+    /// Node C opens a link to B and identifies as C, but its Preflight
+    /// frame claims node A's main identity, while A already has a link
+    /// and a completed preflight at B. B must reject C's preflight,
+    /// leave A's PeerState alone, and attribute nothing from C to A.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spoofed_preflight_identity_is_rejected() {
+        let bind_b = format!("127.0.0.1:{}", next_port());
+        let node_b = node(ReticulumInterfaceConfig::TcpServer {
+            bind: bind_b.clone(),
+        })
+        .await;
+        let node_a = node(ReticulumInterfaceConfig::TcpClient {
+            target: bind_b.clone(),
+        })
+        .await;
+        let node_c = node(ReticulumInterfaceConfig::TcpClient {
+            target: bind_b.clone(),
+        })
+        .await;
+        let a_hash = node_a.local_identity_hash();
+        let b_hash = node_b.local_identity_hash();
+        let c_hash = node_c.local_identity_hash();
+        let url_a = identity_hash_to_url(&a_hash).unwrap();
+        let url_c = identity_hash_to_url(&c_hash).unwrap();
+
+        // B runs the routers under test.
+        let (rec_b, hnd_b) = mk_handler();
+        let state = RouterState::new(1024 * 1024, 10, 30);
+        let ep_b = node_b.endpoint().clone();
+        let _hl = spawn_links_router(
+            ep_b.recv_links().await.unwrap(),
+            state.clone(),
+            hnd_b.clone(),
+            ep_b.clone(),
+            b_hash,
+        );
+        let _hd = spawn_data_router(
+            ep_b.recv_resource_data().await.unwrap(),
+            state.clone(),
+            hnd_b.clone(),
+        );
+        let _hc = spawn_close_router(
+            ep_b.recv_link_closures().await.unwrap(),
+            state.clone(),
+            hnd_b.clone(),
+        );
+        let alpha = space("spoof");
+        let dest_b = node_b.register_space(&alpha).await.unwrap();
+        state.register_dest(dest_b.address_hash(), alpha.clone());
+
+        // A and C learn B's identity from B's announce.
+        let mut ann_a = node_a.endpoint().recv_announces().await.unwrap();
+        let mut ann_c = node_c.endpoint().recv_announces().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        dest_b.announce(None).await.unwrap();
+        let b_identity_at_a = learn_identity(&mut ann_a, b_hash).await;
+        let b_identity_at_c = learn_identity(&mut ann_c, b_hash).await;
+
+        // A links to B, identifies (backend), and sends an honest
+        // preflight.
+        let link_a = node_a
+            .endpoint()
+            .link_to(b_identity_at_a, "kitsune2".into(), space_hex(&alpha))
+            .await
+            .unwrap();
+        wait_for_link_active(&link_a, Duration::from_secs(10))
+            .await
+            .unwrap();
+        link_a
+            .send_small(&preflight_frame(a_hash, b"from-a"))
+            .await
+            .unwrap();
+        wait_until("A's preflight at B", || {
+            !rec_b.recvd.lock().expect("poison").is_empty()
+        })
+        .await;
+
+        let ps_a = state
+            .peer_states
+            .read()
+            .expect("poison")
+            .get(&url_a)
+            .cloned()
+            .expect("A's PeerState at B");
+        let pf_a = *ps_a.preflight_state.lock().expect("poison");
+        assert!(pf_a.remote_received);
+        let a_link_at_b = ps_a.get_link(&alpha).expect("A's link at B").id();
+
+        // C links to B, identifies as C (backend), then claims to be A.
+        let link_c = node_c
+            .endpoint()
+            .link_to(b_identity_at_c, "kitsune2".into(), space_hex(&alpha))
+            .await
+            .unwrap();
+        wait_for_link_active(&link_c, Duration::from_secs(10))
+            .await
+            .unwrap();
+        link_c
+            .send_small(&preflight_frame(a_hash, b"from-c"))
+            .await
+            .unwrap();
+        // A Data frame that would be recorded if it reached the handler.
+        let inner = kitsune2_api::K2Proto {
+            ty: kitsune2_api::K2WireType::Preflight as i32,
+            data: Bytes::from_static(b"data-from-c"),
+            space_id: None,
+            module_id: None,
+        }
+        .encode_to_vec();
+        link_c
+            .send_small(
+                &encode_frame(&ReticulumFrame::Data(Bytes::from(inner)), 1024)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        wait_until("B to drop C", || {
+            rec_b
+                .peer_disconnects
+                .lock()
+                .expect("poison")
+                .iter()
+                .any(|(u, _)| u == &url_c)
+        })
+        .await;
+        // Room for any late frame from C to be (mis)routed.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // B rejected C's preflight: C is gone from B's state.
+        assert!(
+            !state
+                .peer_states
+                .read()
+                .expect("poison")
+                .contains_key(&url_c)
+        );
+        let reg = state.link_registry.read().expect("poison");
+        assert_eq!(reg.len(), 1, "only A's link stays registered");
+        let entry = reg.get(&a_link_at_b).expect("A's link registered");
+        assert_eq!(entry.peer_url, url_a);
+        drop(reg);
+
+        // A's PeerState at B is unchanged.
+        let ps_a_after = state
+            .peer_states
+            .read()
+            .expect("poison")
+            .get(&url_a)
+            .cloned()
+            .expect("A's PeerState still at B");
+        assert!(Arc::ptr_eq(&ps_a, &ps_a_after), "A's PeerState replaced");
+        assert_eq!(*ps_a_after.preflight_state.lock().expect("poison"), pf_a);
+        assert_eq!(ps_a_after.link_count(), 1);
+        assert_eq!(ps_a_after.get_link(&alpha).unwrap().id(), a_link_at_b);
+
+        // Nothing from C reached the handler, under A's URL or any other.
+        let recvd = rec_b.recvd.lock().expect("poison").clone();
+        assert_eq!(recvd, vec![(url_a.clone(), Bytes::from_static(b"from-a"))]);
+        assert!(
+            !rec_b
+                .peer_disconnects
+                .lock()
+                .expect("poison")
+                .iter()
+                .any(|(u, _)| u == &url_a),
+            "A must not be disconnected"
+        );
+    }
 }

@@ -28,12 +28,15 @@
 //! The preflight frame carries the sender's **main** identity address
 //! hash (the one derived from their `PrivateIdentity`). This is
 //! distinct from the per-link ephemeral identity rns sees in the link
-//! request, which `Link::peer_identity()` exposes. The transport needs
-//! the main identity to key its `PeerState` and `link_registry` under
-//! the same URL that kitsune2's `AgentInfoSigned.url` advertises —
-//! otherwise gossip messages arrive under one URL while the peer
-//! store has the agent under another, and kitsune2's block check
-//! filters them all out.
+//! request. The transport needs the main identity to key its
+//! `PeerState` and `link_registry` under the same URL that kitsune2's
+//! `AgentInfoSigned.url` advertises — otherwise gossip messages arrive
+//! under one URL while the peer store has the agent under another, and
+//! kitsune2's block check filters them all out.
+//!
+//! The claim is trusted only on links without a proven peer identity
+//! (`Link::peer_identity_proven() == false`). On a proven link the
+//! data router rejects a preflight whose claim differs from the proof.
 //!
 //! `TAG_CHUNKED` frames fragment one logical Data payload across
 //! multiple Link packets when it exceeds the backend's plaintext MDU;

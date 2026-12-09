@@ -860,6 +860,13 @@ impl Link for RealLink {
         self.peer_hash
     }
 
+    fn peer_identity_proven(&self) -> bool {
+        // The LXMF-rs backend does not yet feed the proven identity
+        // (`LinkEvent::PeerIdentified`) into `peer_hash`, so the data
+        // router keeps its legacy re-key path for this backend.
+        false
+    }
+
     fn local_destination_hash(&self) -> AddressHash {
         self.local_dest_hash
     }
@@ -896,5 +903,15 @@ impl Link for RealLink {
 
     fn teardown(&self) -> Option<Vec<u8>> {
         None
+    }
+
+    fn close(&self) -> BoxFut<'_, K2Result<()>> {
+        // Only called by the data router for links with a proven peer
+        // identity, which this backend does not report yet.
+        Box::pin(async move {
+            Err(K2Error::other(
+                "LXMF-rs backend: Link::close is not supported",
+            ))
+        })
     }
 }

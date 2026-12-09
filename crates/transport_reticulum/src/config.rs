@@ -112,13 +112,14 @@ pub struct ReticulumTransportConfig {
     pub beechat: ReticulumBeechatConfig,
 }
 
-/// Beechat-backend-only `TransportConfig` extras.
+/// Beechat-backend-only extras.
 ///
-/// The Beechat crate's `TransportConfig` exposes a handful of knobs
-/// — retransmit/broadcast/reroute/restart/announce-forever — that
-/// have no equivalent in the LXMF-rs backend. This struct carries
-/// them through `ReticulumTransportConfig`; `None` means "leave the
-/// Beechat default in place" (all default to `false` upstream).
+/// The Beechat crate exposes a handful of knobs —
+/// retransmit/reroute/restart/announce-forever on its
+/// `TransportConfig`, and broadcast on each UDP interface — that have
+/// no equivalent in the LXMF-rs backend. This struct carries them
+/// through `ReticulumTransportConfig`; `None` means "leave the Beechat
+/// default in place" (all default to `false` upstream).
 #[derive(
     Debug,
     Clone,
@@ -134,7 +135,8 @@ pub struct ReticulumBeechatConfig {
     /// Act as a transport node, forwarding packets for others.
     #[schemars(default)]
     pub retransmit: Option<bool>,
-    /// Enable broadcast mode.
+    /// Enable broadcast mode on every UDP interface. The value is
+    /// passed to each Beechat UDP interface constructor.
     #[schemars(default)]
     pub broadcast: Option<bool>,
     /// Replace known routes to distant destinations with equally-long
@@ -208,13 +210,9 @@ pub enum ReticulumInterfaceConfig {
     /// means no tx task; no group means no multicast receive) — use
     /// `TcpClient` / `TcpServer` for point-to-point TCP instead.
     ///
-    /// Multicast support depends on the backend:
-    /// - `backend-lxmf` honors multicast fully.
-    /// - `backend-beechat`'s underlying `reticulum-rs` crate does not
-    ///   currently join multicast groups at the socket layer. A
-    ///   multicast config compiles and runs but won't receive
-    ///   multicast traffic. Use LXMF for LAN discovery, or fix the
-    ///   upstream `reticulum-rs::iface::udp::UdpInterface`.
+    /// Both backends join the multicast group. `backend-beechat` also
+    /// sends point-to-point traffic for a peer found on the group as
+    /// unicast from the same socket.
     Udp {
         /// Local bind address. Ignored when `group` is a multicast
         /// address (the backend uses `group` as the bind).

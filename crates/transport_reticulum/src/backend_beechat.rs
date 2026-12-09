@@ -14,13 +14,16 @@
 //!   `LinkEvent::Data(LinkPayload)` on the in/out link event streams.
 //!   The `PACKET_MDU` is 2048 bytes, so payloads above that bound error
 //!   out for now — a chunking layer is tracked as Phase 4 of the plan.
-//! - Peer identity on a `Link` is read via `Link::peer_identity()` —
-//!   a getter exposed by our Beechat fork
-//!   (`../Reticulum-rs-lrl`). Upstream keeps the field private,
-//!   which forced an unreliable `destination().identity` reading
-//!   that was wrong for inbound links (§Risks-1 of
-//!   `PLAN-beechat-backend.md`). The fork adds one small getter and
-//!   this backend uses it uniformly for inbound and outbound links.
+//! - Peer identity on a `Link` is proven, never claimed. An outbound
+//!   link's peer is the destination identity we linked to: its link
+//!   proof is signed by that identity. When an outbound link becomes
+//!   active, this backend sends an RNS identify packet
+//!   (`Link::identify`) with our main identity. An inbound link is
+//!   handed to kitsune2 only when `LinkEvent::RemoteIdentified`
+//!   arrives; Beechat emits that event only after it verifies the
+//!   identify signature. Data that arrives on an inbound link before
+//!   then is held back. Both kinds of [`RealLink`] report
+//!   `peer_identity_proven() == true`.
 //! - `TransportConfig` in Beechat has no link-idle / link-proof timeout
 //!   setters; those values are compile-time constants in the crate.
 //!   Beechat-specific knobs (`set_retransmit`, `set_announce_forever`,
@@ -74,30 +77,28 @@ pub(crate) async fn create_endpoint_from_config(
     let mut transport_config = reticulum::transport::TransportConfig::new(
         format!("kitsune2-{}", identity_hash.to_hex_string()),
         &identity,
-        false,
     );
 
     // Optional Beechat-only flags. Each is surfaced via
     // `ReticulumTransportConfig::beechat`; all are `Option<bool>` with
-    // `None` meaning "leave the Beechat default".
+    // `None` meaning "leave the Beechat default". `broadcast` is not a
+    // transport setting any more: it goes to each UDP interface (see
+    // [`plan_udp_interface`]).
     let b = &config.beechat;
     if let Some(v) = b.retransmit {
-        transport_config.set_retransmit(v);
-    }
-    if let Some(v) = b.broadcast {
-        transport_config.set_broadcast(v);
+        transport_config = transport_config.set_retransmit(v);
     }
     if let Some(v) = b.reroute_eager {
-        transport_config.set_reroute_eager(v);
+        transport_config = transport_config.set_reroute_eager(v);
     }
     if let Some(v) = b.restart_outlinks {
-        transport_config.set_restart_outlinks(v);
+        transport_config = transport_config.set_restart_outlinks(v);
     }
     if let Some(v) = b.announce_forever {
-        transport_config.set_announce_forever(v);
+        transport_config = transport_config.set_announce_forever(v);
     }
 
-    let transport = reticulum::transport::Transport::new(transport_config);
+    let transport = transport_config.build();
     let transport = Arc::new(TokioMutex::new(transport));
 
     // Subscribe to the broadcast channels BEFORE starting interfaces.
@@ -118,7 +119,7 @@ pub(crate) async fn create_endpoint_from_config(
         )
     };
 
-    start_interfaces(&transport, &config.interfaces).await?;
+    start_interfaces(&transport, &config.interfaces, &config.beechat).await?;
 
     Ok(Arc::new(
         RealEndpoint::with_receivers(
@@ -130,6 +131,42 @@ pub(crate) async fn create_endpoint_from_config(
         )
         .await,
     ))
+}
+
+/// How one configured UDP interface is built on the Beechat stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UdpInterfacePlan {
+    /// Address the socket binds to.
+    pub bind: String,
+    /// Address outbound packets go to, if any.
+    pub forward: Option<String>,
+    /// Whether the interface is a multicast interface (built with
+    /// `Transport::add_multicast_udp_interface`).
+    pub multicast: bool,
+    /// The `broadcast` argument of the UDP interface constructor, from
+    /// [`ReticulumBeechatConfig::broadcast`](crate::config::ReticulumBeechatConfig::broadcast).
+    pub broadcast: bool,
+}
+
+/// Resolve one `ReticulumInterfaceConfig::Udp` entry into the arguments
+/// for the Beechat UDP interface constructors.
+pub(crate) fn plan_udp_interface(
+    bind: &str,
+    group: Option<&str>,
+    beechat: &crate::config::ReticulumBeechatConfig,
+) -> UdpInterfacePlan {
+    let (bind, forward) = crate::config::resolve_udp_addrs(bind, group);
+    let multicast = crate::config::is_multicast_addr(&bind)
+        || forward
+            .as_deref()
+            .map(crate::config::is_multicast_addr)
+            .unwrap_or(false);
+    UdpInterfacePlan {
+        bind,
+        forward,
+        multicast,
+        broadcast: beechat.broadcast.unwrap_or(false),
+    }
 }
 
 /// Spawn each configured interface on the Transport's
@@ -146,6 +183,7 @@ pub(crate) async fn create_endpoint_from_config(
 async fn start_interfaces(
     transport: &SharedTransport,
     interfaces: &[ReticulumInterfaceConfig],
+    beechat: &crate::config::ReticulumBeechatConfig,
 ) -> K2Result<()> {
     let iface_manager = {
         let t = transport.lock().await;
@@ -177,15 +215,8 @@ async fn start_interfaces(
                 info!(%bind, "Started Beechat TCP server interface");
             }
             ReticulumInterfaceConfig::Udp { bind, group } => {
-                let (effective_bind, effective_forward) =
-                    crate::config::resolve_udp_addrs(bind, group.as_deref());
-                let is_mcast =
-                    crate::config::is_multicast_addr(&effective_bind)
-                        || effective_forward
-                            .as_deref()
-                            .map(crate::config::is_multicast_addr)
-                            .unwrap_or(false);
-                if is_mcast {
+                let plan = plan_udp_interface(bind, group.as_deref(), beechat);
+                if plan.multicast {
                     // Route through Transport so it registers the
                     // PeerRouting map with its handler. Taking the
                     // transport lock (not the iface_manager lock) is
@@ -193,22 +224,25 @@ async fn start_interfaces(
                     // locks both internally.
                     let t = transport.lock().await;
                     t.add_multicast_udp_interface(
-                        effective_bind.clone(),
-                        effective_forward.clone(),
+                        plan.bind.clone(),
+                        plan.forward.clone(),
+                        plan.broadcast,
                     )
                     .await;
                 } else {
                     let mut mgr = iface_manager.lock().await;
                     let udp = reticulum::iface::udp::UdpInterface::new(
-                        effective_bind.clone(),
-                        effective_forward.clone(),
+                        plan.bind.clone(),
+                        plan.forward.clone(),
+                        plan.broadcast,
                     );
                     mgr.spawn(udp, reticulum::iface::udp::UdpInterface::spawn);
                 }
                 info!(
-                    bind = %effective_bind,
-                    forward = ?effective_forward,
-                    multicast = is_mcast,
+                    bind = %plan.bind,
+                    forward = ?plan.forward,
+                    multicast = plan.multicast,
+                    broadcast = plan.broadcast,
                     "Started Beechat UDP interface",
                 );
             }
@@ -301,6 +335,8 @@ impl RealEndpoint {
         );
         spawn_outbound_link_bridge(
             outbound_link_rx,
+            transport.clone(),
+            identity.clone(),
             data_tx.clone(),
             close_tx.clone(),
             link_status.clone(),
@@ -375,9 +411,18 @@ fn spawn_announce_bridge(
     });
 }
 
+/// Most `LinkEvent::Data` payloads held for one inbound link while it
+/// waits for `LinkEvent::RemoteIdentified`. The initiator sends its
+/// identify packet before any data, so this only absorbs reordering.
+const MAX_UNIDENTIFIED_DATA: usize = 16;
+
 /// Bridge `Transport::in_link_events` → our `recv_links` mpsc (on
-/// `Activated`), our data mpsc (on `Data`), and our close mpsc
+/// `RemoteIdentified`), our data mpsc (on `Data`), and our close mpsc
 /// (on `Closed`).
+///
+/// An inbound link is handed to kitsune2 only when Beechat reports the
+/// initiator's verified identity. Until then its `Data` events are held
+/// (up to [`MAX_UNIDENTIFIED_DATA`]) and released right after the link.
 fn spawn_inbound_link_bridge(
     mut link_rx: broadcast::Receiver<
         reticulum::destination::link::LinkEventData,
@@ -390,6 +435,9 @@ fn spawn_inbound_link_bridge(
 ) {
     tokio::spawn(async move {
         use reticulum::destination::link::LinkEvent;
+        use std::collections::{HashMap, HashSet};
+        let mut identified: HashSet<LinkId> = HashSet::new();
+        let mut held: HashMap<LinkId, Vec<Bytes>> = HashMap::new();
         loop {
             match link_rx.recv().await {
                 Ok(event) => match event.event {
@@ -398,52 +446,70 @@ fn spawn_inbound_link_bridge(
                             .write()
                             .expect("poisoned")
                             .insert(event.id, LinkStatus::Active);
+                    }
+                    LinkEvent::RemoteIdentified(remote) => {
                         let link_arc = {
                             let t = transport.lock().await;
                             t.find_in_link(&event.id).await
                         };
                         let Some(link_arc) = link_arc else {
-                            warn!(
+                            debug!(
                                 link_id = ?event.id,
-                                "Activated inbound link not found in transport"
+                                "identified inbound link not found in transport"
                             );
+                            held.remove(&event.id);
                             continue;
                         };
-                        match RealLink::from_inner(
+                        let real = RealLink::from_inner(
                             link_arc,
+                            remote.address_hash,
                             status_cache.clone(),
                             transport.clone(),
                         )
-                        .await
+                        .await;
+                        debug!(
+                            link_id = ?event.id,
+                            peer = ?remote.address_hash,
+                            "inbound link identified"
+                        );
+                        identified.insert(event.id);
+                        if links_tx
+                            .send(Arc::new(real) as DynLink)
+                            .await
+                            .is_err()
                         {
-                            Ok(real) => {
-                                if links_tx
-                                    .send(Arc::new(real) as DynLink)
-                                    .await
-                                    .is_err()
-                                {
-                                    debug!(
-                                        "inbound links bridge: receiver closed"
-                                    );
-                                    return;
-                                }
-                            }
-                            Err(e) => {
-                                warn!(
-                                    ?e,
-                                    "Failed to wrap activated inbound link"
-                                );
+                            debug!("inbound links bridge: receiver closed");
+                            return;
+                        }
+                        for data in held.remove(&event.id).unwrap_or_default() {
+                            if data_tx.send((event.id, data)).await.is_err() {
+                                debug!("inbound data bridge: receiver closed");
+                                return;
                             }
                         }
                     }
                     LinkEvent::Data(payload) => {
                         let data = Bytes::copy_from_slice(payload.as_slice());
+                        if !identified.contains(&event.id) {
+                            let queue = held.entry(event.id).or_default();
+                            if queue.len() < MAX_UNIDENTIFIED_DATA {
+                                queue.push(data);
+                            } else {
+                                debug!(
+                                    link_id = ?event.id,
+                                    "data on unidentified inbound link -- dropping"
+                                );
+                            }
+                            continue;
+                        }
                         if data_tx.send((event.id, data)).await.is_err() {
                             debug!("inbound data bridge: receiver closed");
                             return;
                         }
                     }
                     LinkEvent::Closed => {
+                        identified.remove(&event.id);
+                        held.remove(&event.id);
                         status_cache
                             .write()
                             .expect("poisoned")
@@ -467,6 +533,35 @@ fn spawn_inbound_link_bridge(
     });
 }
 
+/// Send an RNS identify packet with our main identity on the outbound
+/// link `link_id` to destination `dest`, so the remote can key us by
+/// our main identity.
+async fn identify_outbound_link(
+    transport: &SharedTransport,
+    identity: &PrivateIdentity,
+    link_id: LinkId,
+    dest: AddressHash,
+) -> K2Result<()> {
+    let t = transport.lock().await;
+    // Beechat keeps one outbound link per destination.
+    let link_arc = t.find_out_link(&dest).await.ok_or_else(|| {
+        K2Error::other("activated outbound link not found in transport")
+    })?;
+    let packet = {
+        let link = link_arc.lock().await;
+        if *link.id() != link_id {
+            return Err(K2Error::other(
+                "outbound link for destination was replaced",
+            ));
+        }
+        link.identify(identity).map_err(|e| {
+            K2Error::other(format!("Beechat Link::identify failed: {e:?}"))
+        })?
+    };
+    t.send_packet(packet).await;
+    Ok(())
+}
+
 /// Bridge `Transport::out_link_events` → status cache, data mpsc, and
 /// close mpsc. Outbound `Activated` doesn't surface a new `DynLink`
 /// (we already returned one from `link_to`), but we do still want to
@@ -477,6 +572,8 @@ fn spawn_outbound_link_bridge(
     mut link_rx: broadcast::Receiver<
         reticulum::destination::link::LinkEventData,
     >,
+    transport: SharedTransport,
+    identity: PrivateIdentity,
     data_tx: mpsc::Sender<(LinkId, Bytes)>,
     close_tx: mpsc::Sender<LinkId>,
     status_cache: LinkStatusCache,
@@ -487,6 +584,24 @@ fn spawn_outbound_link_bridge(
             match link_rx.recv().await {
                 Ok(event) => match event.event {
                     LinkEvent::Activated => {
+                        // Identify before the status flips to Active:
+                        // kitsune2 sends its preflight only once the
+                        // status is Active, so the identify packet goes
+                        // out first.
+                        if let Err(e) = identify_outbound_link(
+                            &transport,
+                            &identity,
+                            event.id,
+                            event.address_hash,
+                        )
+                        .await
+                        {
+                            info!(
+                                ?e,
+                                link_id = ?event.id,
+                                "could not identify on outbound link"
+                            );
+                        }
                         status_cache
                             .write()
                             .expect("poisoned")
@@ -509,7 +624,7 @@ fn spawn_outbound_link_bridge(
                             return;
                         }
                     }
-                    LinkEvent::Proof(_) => {}
+                    LinkEvent::Proof(_) | LinkEvent::RemoteIdentified(_) => {}
                 },
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     warn!(n, "outbound link bridge lagged");
@@ -557,6 +672,7 @@ impl Endpoint for RealEndpoint {
             // helper like LXMF-rs; we construct a
             // `SingleOutputDestination` directly and take its `desc`.
             let name = DestinationName::new(&app_name, &aspect);
+            let peer_hash = identity.address_hash;
             let out_dest = SingleOutputDestination::new(identity, name);
             let desc = out_dest.desc;
 
@@ -564,12 +680,15 @@ impl Endpoint for RealEndpoint {
                 let t = self.transport.lock().await;
                 t.link(desc).await
             };
+            // The link proof is signed by `identity`, so the peer is
+            // proven once the link is active.
             let real = RealLink::from_inner(
                 link_arc,
+                peer_hash,
                 self.link_status.clone(),
                 self.transport.clone(),
             )
-            .await?;
+            .await;
             Ok(Arc::new(real) as DynLink)
         })
     }
@@ -751,11 +870,9 @@ impl Destination for RealDestination {
 /// Real `Link` implementation. Caches immutable fields so trait
 /// methods can answer without acquiring the link's mutex.
 ///
-/// `peer_hash` is read via `Link::peer_identity()` — a getter added
-/// by our Beechat fork (`reticulum = { path = "../Reticulum-rs-lrl" }`
-/// in the workspace root). Upstream keeps that field private, which
-/// would force a fragile `destination().identity` reading that's
-/// wrong for inbound links.
+/// `peer_hash` is the peer's main identity, proven by the stack: for
+/// an outbound link it is the identity the link proof is signed with;
+/// for an inbound link it comes from `LinkEvent::RemoteIdentified`.
 pub(crate) struct RealLink {
     inner: Arc<TokioMutex<reticulum::destination::link::Link>>,
     id: LinkId,
@@ -780,34 +897,30 @@ impl std::fmt::Debug for RealLink {
 impl RealLink {
     async fn from_inner(
         inner: Arc<TokioMutex<reticulum::destination::link::Link>>,
+        peer_hash: AddressHash,
         status_cache: LinkStatusCache,
         transport: SharedTransport,
-    ) -> K2Result<Self> {
-        let (id, peer_hash, local_dest_hash, status) = {
+    ) -> Self {
+        let (id, local_dest_hash, status) = {
             let link = inner.lock().await;
             let id = *link.id();
-            // Read the peer identity via the fork-added getter. This
-            // is correct for both inbound links (peer identity
-            // extracted from the link request) and outbound links
-            // (populated during handshake when the proof arrives).
-            let peer_hash = link.peer_identity().address_hash;
             let local_dest_hash = link.destination().address_hash;
             let status = map_status(link.status());
-            (id, peer_hash, local_dest_hash, status)
+            (id, local_dest_hash, status)
         };
         status_cache
             .write()
             .expect("poisoned")
             .entry(id)
             .or_insert(status);
-        Ok(Self {
+        Self {
             inner,
             id,
             peer_hash,
             local_dest_hash,
             transport,
             status_cache,
-        })
+        }
     }
 }
 
@@ -829,6 +942,10 @@ impl Link for RealLink {
 
     fn peer_identity_hash(&self) -> AddressHash {
         self.peer_hash
+    }
+
+    fn peer_identity_proven(&self) -> bool {
+        true
     }
 
     fn local_destination_hash(&self) -> AddressHash {
@@ -867,5 +984,14 @@ impl Link for RealLink {
 
     fn teardown(&self) -> Option<Vec<u8>> {
         None
+    }
+
+    fn close(&self) -> BoxFut<'_, K2Result<()>> {
+        Box::pin(async move {
+            let t = self.transport.lock().await;
+            t.link_close(self.id).await.map_err(|e| {
+                K2Error::other(format!("Beechat link_close failed: {e:?}"))
+            })
+        })
     }
 }

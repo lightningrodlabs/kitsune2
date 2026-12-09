@@ -32,7 +32,25 @@ pub(crate) trait Link: Send + Sync + std::fmt::Debug {
     fn id(&self) -> LinkId;
 
     /// Get the peer's public Identity address hash.
+    ///
+    /// See [`Self::peer_identity_proven`] for whether this is the
+    /// peer's main identity or only a per-link (ephemeral) one.
     fn peer_identity_hash(&self) -> AddressHash;
+
+    /// Whether [`Self::peer_identity_hash`] is the peer's main identity,
+    /// proven by the Reticulum stack.
+    ///
+    /// For an outbound link the link proof is signed by the remote
+    /// destination's identity. For an inbound link the initiator proves
+    /// its identity with an RNS identify packet. When this returns
+    /// `true`, the data router does not trust the main identity that a
+    /// `Preflight` frame claims: it rejects a frame whose claim differs
+    /// from the proven identity (see `crate::routers`).
+    ///
+    /// When `false`, the identity is per-link only, and the data router
+    /// keeps the legacy behavior of re-keying the peer under the
+    /// identity the `Preflight` frame claims.
+    fn peer_identity_proven(&self) -> bool;
 
     /// Get the address hash of the **local** destination this link
     /// terminates at.
@@ -59,6 +77,10 @@ pub(crate) trait Link: Send + Sync + std::fmt::Debug {
 
     /// Tear down the link, returning a teardown packet if applicable.
     fn teardown(&self) -> Option<Vec<u8>>;
+
+    /// Close the link on the Reticulum stack. The backend reports the
+    /// close through `Endpoint::recv_link_closures` as usual.
+    fn close(&self) -> BoxFut<'_, K2Result<()>>;
 }
 
 /// Trait abstracting a Reticulum Destination (per-space, inbound).

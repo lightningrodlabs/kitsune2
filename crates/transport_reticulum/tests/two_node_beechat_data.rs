@@ -129,21 +129,20 @@ fn make_config(
     }
 }
 
-// ---------------------------------------------------------------------------
-// The test.
-// ---------------------------------------------------------------------------
+/// Two Beechat-backed transports joined to one space over localhost
+/// TCP, with identity caches populated in both directions.
+struct Pair {
+    node_a: Arc<ReticulumNode>,
+    node_b: Arc<ReticulumNode>,
+    h_a: Arc<RecHandler>,
+    h_b: Arc<RecHandler>,
+    trans_a: kitsune2_api::DynTransport,
+    trans_b: kitsune2_api::DynTransport,
+    space: SpaceId,
+    space_b: Arc<RecSpaceHandler>,
+}
 
-/// End-to-end data roundtrip on the Beechat backend: A's
-/// `send_space_notify(...)` surfaces on B's
-/// `TxSpaceHandler::recv_space_notify` through the real Beechat
-/// transport over localhost TCP.
-///
-/// This exercises every piece the smoke test in `two_node_beechat.rs`
-/// does *not*: announce propagation, identity-cache population,
-/// outbound-link establishment, preflight handshake, and ≤ MDU data
-/// delivery via `Link::send_small`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn data_roundtrip_a_to_b_beechat() {
+async fn setup_pair(space_name: &'static [u8]) -> Pair {
     let port_a = next_port();
     let port_b = next_port();
     let bind_a = format!("127.0.0.1:{port_a}");
@@ -199,10 +198,10 @@ async fn data_roundtrip_a_to_b_beechat() {
 
     // Register the space on both sides; this starts the per-space
     // announce publisher tasks.
-    let space = SpaceId::from(Bytes::from_static(b"beechat-e2e"));
+    let space = SpaceId::from(Bytes::from_static(space_name));
     let space_a = Arc::new(RecSpaceHandler::default());
     let space_b = Arc::new(RecSpaceHandler::default());
-    let _ = trans_a.register_space_handler(space.clone(), space_a.clone());
+    let _ = trans_a.register_space_handler(space.clone(), space_a);
     let _ = trans_b.register_space_handler(space.clone(), space_b.clone());
 
     // Wait for at least one announce cycle so the identity caches
@@ -211,45 +210,110 @@ async fn data_roundtrip_a_to_b_beechat() {
     // it comfortably on localhost.
     tokio::time::sleep(Duration::from_secs(3)).await;
 
+    Pair {
+        node_a,
+        node_b,
+        h_a,
+        h_b,
+        trans_a,
+        trans_b,
+        space,
+        space_b,
+    }
+}
+
+impl Pair {
+    /// Poll B's space handler until a notify surfaces.
+    async fn wait_for_notify_at_b(&self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if !self.space_b.notifies.lock().expect("poison").is_empty() {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                let a_pcs =
+                    self.h_a.peer_connects.lock().expect("poison").len();
+                let b_pcs =
+                    self.h_b.peer_connects.lock().expect("poison").len();
+                panic!(
+                    "timed out waiting for B's recv_space_notify. \
+                     A.peer_connects={a_pcs}, B.peer_connects={b_pcs}",
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The tests.
+// ---------------------------------------------------------------------------
+
+/// End-to-end data roundtrip on the Beechat backend: A's
+/// `send_space_notify(...)` surfaces on B's
+/// `TxSpaceHandler::recv_space_notify` through the real Beechat
+/// transport over localhost TCP.
+///
+/// This exercises every piece the smoke test in `two_node_beechat.rs`
+/// does *not*: announce propagation, identity-cache population,
+/// outbound-link establishment, preflight handshake, and ≤ MDU data
+/// delivery via `Link::send_small`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn data_roundtrip_a_to_b_beechat() {
+    let pair = setup_pair(b"beechat-e2e").await;
+
     // Build B's URL so A knows whom to link to.
-    let b_hash = node_b.local_identity_hash();
+    let b_hash = pair.node_b.local_identity_hash();
     let b_url = internal_testing::identity_hash_to_url(&b_hash).expect("b url");
 
     // Fire the notify. Payload sized well below the 2048-byte
-    // Beechat PACKET_MDU so the `Link::send_small` path is exercised
-    // (the `send_resource` path isn't wired for Beechat yet; see
-    // PLAN-beechat-backend.md Phase 4).
+    // Beechat PACKET_MDU so the `Link::send_small` path is exercised.
     let payload = Bytes::from_static(b"hello, kitsune over Beechat Reticulum");
-    trans_a
-        .send_space_notify(b_url.clone(), space.clone(), payload.clone())
+    pair.trans_a
+        .send_space_notify(b_url.clone(), pair.space.clone(), payload.clone())
         .await
         .expect("send_space_notify");
 
-    // Poll B's space handler until the notify surfaces.
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        if !space_b.notifies.lock().unwrap().is_empty() {
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            let a_pcs = h_a.peer_connects.lock().unwrap().len();
-            let b_pcs = h_b.peer_connects.lock().unwrap().len();
-            panic!(
-                "timed out waiting for B's recv_space_notify. \
-                 A.peer_connects={a_pcs}, B.peer_connects={b_pcs}",
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    pair.wait_for_notify_at_b().await;
 
-    let notifies = space_b.notifies.lock().unwrap();
+    let notifies = pair.space_b.notifies.lock().expect("poison");
     assert_eq!(notifies.len(), 1, "expected exactly one notify on B");
     let (_peer, sid, data) = &notifies[0];
-    assert_eq!(sid, &space);
+    assert_eq!(sid, &pair.space);
     assert_eq!(data, &payload);
+}
 
-    // Drop the transports so their background tasks shut down cleanly
-    // before the runtime tears down.
-    drop(trans_a);
-    drop(trans_b);
+/// B learns who A is from the RNS identify exchange on A's inbound
+/// link: the frame A sends surfaces at B under A's main URL, and B
+/// lists A among its connected peers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbound_peer_known_after_remote_identified() {
+    let pair = setup_pair(b"beechat-identify").await;
+
+    let a_url = internal_testing::identity_hash_to_url(
+        &pair.node_a.local_identity_hash(),
+    )
+    .expect("a url");
+    let b_url = internal_testing::identity_hash_to_url(
+        &pair.node_b.local_identity_hash(),
+    )
+    .expect("b url");
+
+    pair.trans_a
+        .send_space_notify(
+            b_url,
+            pair.space.clone(),
+            Bytes::from_static(b"who am I"),
+        )
+        .await
+        .expect("send_space_notify");
+
+    pair.wait_for_notify_at_b().await;
+
+    let notifies = pair.space_b.notifies.lock().expect("poison").clone();
+    assert_eq!(notifies.len(), 1, "expected exactly one notify on B");
+    assert_eq!(notifies[0].0, a_url, "B attributes the frame to A's URL");
+
+    let connected = pair.trans_b.get_connected_peers().await.expect("peers");
+    assert_eq!(connected, vec![a_url], "B lists A as its one peer");
 }

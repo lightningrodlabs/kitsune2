@@ -437,7 +437,14 @@ impl ReticulumTransport {
                     .link_registry
                     .write()
                     .expect("poisoned")
-                    .insert(link.id(), (remote_url.clone(), space_id.clone()));
+                    .insert(
+                        link.id(),
+                        routers::RegisteredLink {
+                            peer_url: remote_url.clone(),
+                            space_id: space_id.clone(),
+                            link: link.clone(),
+                        },
+                    );
 
                 // rns returns the link object immediately, but the
                 // link is still in `Pending` / `Handshake` state
@@ -599,7 +606,7 @@ impl TxImp for ReticulumTransport {
             .link_registry
             .write()
             .expect("poisoned")
-            .retain(|_, (url, _)| url != &peer);
+            .retain(|_, entry| entry.peer_url != peer);
         Box::pin(async {})
     }
 

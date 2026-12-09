@@ -362,6 +362,10 @@ pub(crate) struct FakeLink {
     pub(crate) sent: Arc<Mutex<Vec<Vec<u8>>>>,
     /// True if `teardown()` was called.
     pub(crate) torn_down: Arc<Mutex<bool>>,
+    /// Value returned by `peer_identity_proven()`.
+    proven: bool,
+    /// True if `close()` was called.
+    pub(crate) closed: Arc<Mutex<bool>>,
     /// For a link issued between paired endpoints: the endpoint holding
     /// the other end, and the link id to deliver sent bytes under.
     remote: Mutex<Option<(Weak<FakeEndpoint>, LinkId)>>,
@@ -386,10 +390,31 @@ impl FakeLink {
         )
     }
 
+    /// Like [`Self::new`], but the link reports `peer` as a proven
+    /// main identity, as the Beechat backend does after the RNS
+    /// identify exchange.
+    pub(crate) fn new_proven(id: u8, peer: u8, local_dest: u8) -> Arc<Self> {
+        Self::build(
+            AddressHash::new([id; 16]),
+            AddressHash::new([peer; 16]),
+            AddressHash::new([local_dest; 16]),
+            true,
+        )
+    }
+
     fn from_hashes(
         id: LinkId,
         peer_hash: AddressHash,
         local_dest_hash: AddressHash,
+    ) -> Arc<Self> {
+        Self::build(id, peer_hash, local_dest_hash, false)
+    }
+
+    fn build(
+        id: LinkId,
+        peer_hash: AddressHash,
+        local_dest_hash: AddressHash,
+        proven: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
@@ -398,6 +423,8 @@ impl FakeLink {
             status: Mutex::new(LinkStatus::Active),
             sent: Arc::new(Mutex::new(Vec::new())),
             torn_down: Arc::new(Mutex::new(false)),
+            proven,
+            closed: Arc::new(Mutex::new(false)),
             remote: Mutex::new(None),
         })
     }
@@ -416,6 +443,10 @@ impl Link for FakeLink {
 
     fn peer_identity_hash(&self) -> AddressHash {
         self.peer_hash
+    }
+
+    fn peer_identity_proven(&self) -> bool {
+        self.proven
     }
 
     fn local_destination_hash(&self) -> AddressHash {
@@ -446,6 +477,12 @@ impl Link for FakeLink {
     fn teardown(&self) -> Option<Vec<u8>> {
         *self.torn_down.lock().unwrap() = true;
         None
+    }
+
+    fn close(&self) -> BoxFut<'_, K2Result<()>> {
+        *self.closed.lock().expect("poison") = true;
+        *self.status.lock().expect("poison") = LinkStatus::Closed;
+        Box::pin(async move { Ok(()) })
     }
 }
 

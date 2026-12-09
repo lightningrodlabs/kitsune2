@@ -99,10 +99,9 @@ reticulum-rs-transport = "0.2.0"
 flate2 = "1.0"
 # Alternative Reticulum stack implementation from Beechat — the
 # `backend-beechat` arm of `kitsune2_transport_reticulum`. Pointed at
-# our fork which adds a `Link::peer_identity()` getter required for
-# inbound-link peer tracking — see §Risks-1 of
-# `PLAN-beechat-backend.md`.
-reticulum = { git = "https://github.com/lightningrodlabs/Reticulum-rs", branch = "udp-multicast" }
+# the LRL fork of Beechat upstream main, which adds UDP multicast with
+# per-peer unicast and `AnnounceEvent::hops`.
+reticulum = { path = "../Reticulum-rs-lrl-retic" }
 # kitsune types need to be serializable for network transmission.
 serde = { version = "1.0", features = ["derive"] }
 # kitsune2 agent info is serialized as json to improve debugability of
@@ -177,6 +176,8 @@ iroh-dns = "1.5.0"
 rcgen = "0.14"
 # Deterministic RNG for reproducible tests
 rand_chacha = "0.10"
+# Parse YAML conductor-style configs in transport_reticulum tests
+yaml_serde = "0.10"
 # Used in the schema example
 jsonschema = "0.55"
 

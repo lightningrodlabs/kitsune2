@@ -173,6 +173,9 @@ mod tests {
         fn peer_identity_hash(&self) -> AddressHash {
             AddressHash::new([0u8; 16])
         }
+        fn peer_identity_proven(&self) -> bool {
+            false
+        }
         fn local_destination_hash(&self) -> AddressHash {
             AddressHash::new([0u8; 16])
         }
@@ -187,6 +190,11 @@ mod tests {
         }
         fn teardown(&self) -> Option<Vec<u8>> {
             None
+        }
+        fn close(
+            &self,
+        ) -> kitsune2_api::BoxFut<'_, kitsune2_api::K2Result<()>> {
+            Box::pin(async move { Ok(()) })
         }
     }
 
