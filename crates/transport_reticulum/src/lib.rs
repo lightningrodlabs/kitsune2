@@ -271,7 +271,7 @@ impl Drop for ReticulumTransport {
     fn drop(&mut self) {
         info!(local_url = ?self.local_url, "Dropping Reticulum transport");
         if let Ok(tasks) = self.space_tasks.lock() {
-            for (_, handles) in tasks.iter() {
+            for handles in tasks.values() {
                 for h in handles {
                     h.abort();
                 }
