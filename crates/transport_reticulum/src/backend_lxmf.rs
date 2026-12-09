@@ -351,11 +351,6 @@ fn spawn_announce_bridge(
     });
 }
 
-/// Most data payloads held for one inbound link while it waits for
-/// `LinkEvent::PeerIdentified`. The initiator sends its identify packet
-/// before any data, so this only absorbs reordering.
-const MAX_UNIDENTIFIED_DATA: usize = 16;
-
 /// The rns-transport streams that carry inbound-link state and data.
 struct InboundStreams {
     links: broadcast::Receiver<rns_transport::destination::link::LinkEventData>,
@@ -373,8 +368,10 @@ type DataItem = Option<(LinkId, Bytes)>;
 /// An inbound link is handed to kitsune2 only when rns-transport
 /// reports the initiator's verified identity
 /// (`LinkEvent::PeerIdentified`). Until then, small data packets and
-/// completed resources on that link are held (up to
-/// [`MAX_UNIDENTIFIED_DATA`]) and released right after the link.
+/// completed resources on that link are held in
+/// [`crate::held_frames::HeldFrames`] (capped per link and in link
+/// count) and released right after the link. A link whose held data is
+/// evicted by the link cap is closed.
 /// Data on links this bridge did not see activate inbound (our
 /// outbound links) passes straight through.
 ///
@@ -392,10 +389,11 @@ fn spawn_inbound_bridge(
 ) {
     tokio::spawn(async move {
         use rns_transport::destination::link::LinkEvent;
-        use std::collections::{HashMap, HashSet};
+        use std::collections::HashSet;
         let mut identified: HashSet<LinkId> = HashSet::new();
-        // Key present: an active inbound link that is not identified yet.
-        let mut held: HashMap<LinkId, Vec<Bytes>> = HashMap::new();
+        // Active inbound links that are not identified yet.
+        let mut unidentified: HashSet<LinkId> = HashSet::new();
+        let mut held = crate::held_frames::HeldFrames::default();
         loop {
             let item = tokio::select! {
                 biased;
@@ -407,7 +405,7 @@ fn spawn_inbound_bridge(
                                 .expect("poisoned")
                                 .insert(event.id, LinkStatus::Active);
                             if !identified.contains(&event.id) {
-                                held.entry(event.id).or_default();
+                                unidentified.insert(event.id);
                             }
                             None
                         }
@@ -419,8 +417,12 @@ fn spawn_inbound_bridge(
                                 );
                                 continue;
                             }
-                            let queued =
-                                held.remove(&event.id).unwrap_or_default();
+                            unidentified.remove(&event.id);
+                            if held.was_evicted(&event.id) {
+                                // Already being closed by the link cap.
+                                continue;
+                            }
+                            let queued = held.release(&event.id);
                             let link_arc = {
                                 let t = transport.lock().await;
                                 t.find_in_link(&event.id).await
@@ -465,6 +467,7 @@ fn spawn_inbound_bridge(
                         }
                         LinkEvent::Closed => {
                             identified.remove(&event.id);
+                            unidentified.remove(&event.id);
                             held.remove(&event.id);
                             status_cache
                                 .write()
@@ -519,14 +522,9 @@ fn spawn_inbound_bridge(
             let Some((link_id, data)) = item else {
                 continue;
             };
-            if let Some(queue) = held.get_mut(&link_id) {
-                if queue.len() < MAX_UNIDENTIFIED_DATA {
-                    queue.push(data);
-                } else {
-                    debug!(
-                        ?link_id,
-                        "data on unidentified inbound link -- dropping"
-                    );
+            if unidentified.contains(&link_id) {
+                if let Some(evicted) = held.hold(link_id, data) {
+                    close_in_link(&transport, &evicted).await;
                 }
                 continue;
             }
@@ -536,6 +534,17 @@ fn spawn_inbound_bridge(
             }
         }
     });
+}
+
+/// Tear down inbound link `link_id`, if the transport still has it.
+async fn close_in_link(transport: &SharedTransport, link_id: &LinkId) {
+    let t = transport.lock().await;
+    let Some(link_arc) = t.find_in_link(link_id).await else {
+        return;
+    };
+    if let Err(e) = t.teardown_link(&link_arc).await {
+        debug!(?e, ?link_id, "closing evicted inbound link failed");
+    }
 }
 
 /// Map a `received_data_events` item to a data-router payload.

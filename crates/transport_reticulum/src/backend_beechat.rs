@@ -411,18 +411,15 @@ fn spawn_announce_bridge(
     });
 }
 
-/// Most `LinkEvent::Data` payloads held for one inbound link while it
-/// waits for `LinkEvent::RemoteIdentified`. The initiator sends its
-/// identify packet before any data, so this only absorbs reordering.
-const MAX_UNIDENTIFIED_DATA: usize = 16;
-
 /// Bridge `Transport::in_link_events` → our `recv_links` mpsc (on
 /// `RemoteIdentified`), our data mpsc (on `Data`), and our close mpsc
 /// (on `Closed`).
 ///
 /// An inbound link is handed to kitsune2 only when Beechat reports the
 /// initiator's verified identity. Until then its `Data` events are held
-/// (up to [`MAX_UNIDENTIFIED_DATA`]) and released right after the link.
+/// in [`crate::held_frames::HeldFrames`] (capped per link and in link
+/// count) and released right after the link. A link whose held data is
+/// evicted by the link cap is closed.
 fn spawn_inbound_link_bridge(
     mut link_rx: broadcast::Receiver<
         reticulum::destination::link::LinkEventData,
@@ -435,9 +432,9 @@ fn spawn_inbound_link_bridge(
 ) {
     tokio::spawn(async move {
         use reticulum::destination::link::LinkEvent;
-        use std::collections::{HashMap, HashSet};
+        use std::collections::HashSet;
         let mut identified: HashSet<LinkId> = HashSet::new();
-        let mut held: HashMap<LinkId, Vec<Bytes>> = HashMap::new();
+        let mut held = crate::held_frames::HeldFrames::default();
         loop {
             match link_rx.recv().await {
                 Ok(event) => match event.event {
@@ -448,6 +445,10 @@ fn spawn_inbound_link_bridge(
                             .insert(event.id, LinkStatus::Active);
                     }
                     LinkEvent::RemoteIdentified(remote) => {
+                        if held.was_evicted(&event.id) {
+                            // Already being closed by the link cap.
+                            continue;
+                        }
                         let link_arc = {
                             let t = transport.lock().await;
                             t.find_in_link(&event.id).await
@@ -481,7 +482,7 @@ fn spawn_inbound_link_bridge(
                             debug!("inbound links bridge: receiver closed");
                             return;
                         }
-                        for data in held.remove(&event.id).unwrap_or_default() {
+                        for data in held.release(&event.id) {
                             if data_tx.send((event.id, data)).await.is_err() {
                                 debug!("inbound data bridge: receiver closed");
                                 return;
@@ -491,14 +492,15 @@ fn spawn_inbound_link_bridge(
                     LinkEvent::Data(payload) => {
                         let data = Bytes::copy_from_slice(payload.as_slice());
                         if !identified.contains(&event.id) {
-                            let queue = held.entry(event.id).or_default();
-                            if queue.len() < MAX_UNIDENTIFIED_DATA {
-                                queue.push(data);
-                            } else {
-                                debug!(
-                                    link_id = ?event.id,
-                                    "data on unidentified inbound link -- dropping"
-                                );
+                            if let Some(evicted) = held.hold(event.id, data) {
+                                let t = transport.lock().await;
+                                if let Err(e) = t.link_close(evicted).await {
+                                    debug!(
+                                        ?e,
+                                        link_id = ?evicted,
+                                        "closing evicted inbound link failed"
+                                    );
+                                }
                             }
                             continue;
                         }
