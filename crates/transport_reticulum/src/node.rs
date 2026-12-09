@@ -409,7 +409,7 @@ async fn load_or_generate_identity(
             } else {
                 let identity = PrivateIdentity::new_from_rand(OsRng);
                 let bytes = crate::backend::save_identity_bytes(&identity);
-                tokio::fs::write(path, bytes).await.map_err(|e| {
+                write_private_file(path, &bytes).await.map_err(|e| {
                     K2Error::other_src(
                         format!(
                             "Failed to write identity file: {}",
@@ -429,9 +429,48 @@ async fn load_or_generate_identity(
     }
 }
 
+/// Write `bytes` to a new file at `path` that only the owner can read
+/// and write (mode 0600 on unix): it holds a private key.
+async fn write_private_file(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(path).await?;
+    file.write_all(bytes).await?;
+    file.flush().await
+}
+
 /// Helper to hex-encode a space ID for use as a Reticulum aspect.
 mod hex {
     pub fn encode_to_string(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn generated_identity_file_is_owner_only() {
+        let path = std::env::temp_dir().join(format!(
+            "k2-retic-identity-mode-{}-{}",
+            std::process::id(),
+            kitsune2_api::Timestamp::now().as_micros()
+        ));
+        let config = ReticulumTransportConfig {
+            identity_path: Some(path.clone()),
+            ..Default::default()
+        };
+        load_or_generate_identity(&config).await.unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mode & 0o777, 0o600);
     }
 }
