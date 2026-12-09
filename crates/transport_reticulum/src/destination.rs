@@ -31,26 +31,17 @@ pub(crate) trait Link: Send + Sync + std::fmt::Debug {
     /// Get this link's ID.
     fn id(&self) -> LinkId;
 
-    /// Get the peer's public Identity address hash.
-    ///
-    /// See [`Self::peer_identity_proven`] for whether this is the
-    /// peer's main identity or only a per-link (ephemeral) one.
-    fn peer_identity_hash(&self) -> AddressHash;
-
-    /// Whether [`Self::peer_identity_hash`] is the peer's main identity,
-    /// proven by the Reticulum stack.
+    /// Get the peer's main identity address hash, proven by the
+    /// Reticulum stack.
     ///
     /// For an outbound link the link proof is signed by the remote
     /// destination's identity. For an inbound link the initiator proves
-    /// its identity with an RNS identify packet. When this returns
-    /// `true`, the data router does not trust the main identity that a
-    /// `Preflight` frame claims: it rejects a frame whose claim differs
-    /// from the proven identity (see `crate::routers`).
-    ///
-    /// When `false`, the identity is per-link only, and the data router
-    /// keeps the legacy behavior of re-keying the peer under the
-    /// identity the `Preflight` frame claims.
-    fn peer_identity_proven(&self) -> bool;
+    /// its identity with an RNS identify packet, and the backend hands
+    /// the link out only after the stack verified it. The data router
+    /// does not trust the main identity that a `Preflight` frame
+    /// claims: it rejects a frame whose claim differs from this hash
+    /// (see `crate::routers`).
+    fn peer_identity_hash(&self) -> AddressHash;
 
     /// Get the address hash of the **local** destination this link
     /// terminates at.

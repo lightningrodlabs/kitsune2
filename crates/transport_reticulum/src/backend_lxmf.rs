@@ -12,6 +12,19 @@
 //! routers want a uniform shape — one announce stream, one inbound-link
 //! stream, one `(link_id, bytes)` data stream. [`RealEndpoint`] spawns
 //! bridge tasks on construction that perform that fan-in.
+//!
+//! # Peer identity
+//!
+//! Peer identity on a `Link` is proven, never claimed. An outbound
+//! link's peer is the destination identity we linked to: its link
+//! proof is signed by that identity. When an outbound link becomes
+//! active, this backend sends an RNS identify packet
+//! (`Link::identify_packet`) with our main identity. An inbound link is
+//! handed to kitsune2 only when `LinkEvent::PeerIdentified` arrives;
+//! rns-transport emits that event only after it verifies the identify
+//! signature. Data and resources that arrive on an inbound link before
+//! then are held back. Both kinds of [`RealLink`] report the proven
+//! identity from `peer_identity_hash()`.
 
 use crate::config::{ReticulumInterfaceConfig, ReticulumTransportConfig};
 use crate::destination::{
@@ -257,21 +270,25 @@ impl RealEndpoint {
             Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
 
         spawn_announce_bridge(announce_rx, announce_bridge_tx.clone());
-        spawn_inbound_link_bridge(
-            inbound_link_rx,
+        spawn_inbound_bridge(
+            InboundStreams {
+                links: inbound_link_rx,
+                data: received_data_rx,
+                resources: resource_rx,
+            },
             transport.clone(),
-            identity.as_identity().address_hash,
             links_tx.clone(),
+            data_tx.clone(),
             close_tx.clone(),
             link_status.clone(),
         );
-        spawn_outbound_link_status_bridge(
+        spawn_outbound_link_bridge(
             outbound_link_rx,
+            transport.clone(),
+            identity.clone(),
             close_tx.clone(),
             link_status.clone(),
         );
-        spawn_received_data_bridge(received_data_rx, data_tx.clone());
-        spawn_resource_bridge(resource_rx, data_tx.clone());
 
         Self {
             transport,
@@ -334,70 +351,121 @@ fn spawn_announce_bridge(
     });
 }
 
-/// Bridge `Transport::in_link_events` → our `recv_links` mpsc.
+/// Most data payloads held for one inbound link while it waits for
+/// `LinkEvent::PeerIdentified`. The initiator sends its identify packet
+/// before any data, so this only absorbs reordering.
+const MAX_UNIDENTIFIED_DATA: usize = 16;
+
+/// The rns-transport streams that carry inbound-link state and data.
+struct InboundStreams {
+    links: broadcast::Receiver<rns_transport::destination::link::LinkEventData>,
+    data: broadcast::Receiver<rns_transport::transport::ReceivedData>,
+    resources: broadcast::Receiver<rns_transport::resource::ResourceEvent>,
+}
+
+/// One payload for the data router, or `None` for an event that carries
+/// none.
+type DataItem = Option<(LinkId, Bytes)>;
+
+/// Bridge `Transport::in_link_events`, `received_data_events` and
+/// `resource_events` → our `recv_links`, data and close mpscs.
 ///
-/// We yield a `DynLink` only on `LinkEvent::Activated`, when the
-/// handshake has completed and the link is usable. `find_in_link`
-/// looks up the live `Arc<Mutex<Link>>` in the transport's handler.
-fn spawn_inbound_link_bridge(
-    mut link_rx: broadcast::Receiver<
-        rns_transport::destination::link::LinkEventData,
-    >,
+/// An inbound link is handed to kitsune2 only when rns-transport
+/// reports the initiator's verified identity
+/// (`LinkEvent::PeerIdentified`). Until then, small data packets and
+/// completed resources on that link are held (up to
+/// [`MAX_UNIDENTIFIED_DATA`]) and released right after the link.
+/// Data on links this bridge did not see activate inbound (our
+/// outbound links) passes straight through.
+///
+/// One task reads all three streams, in a biased order with link events
+/// first. A data packet or resource on a link is published after the
+/// link's `Activated` and `PeerIdentified` events, so by the time the
+/// task sees the data it has already seen those events.
+fn spawn_inbound_bridge(
+    mut streams: InboundStreams,
     transport: SharedTransport,
-    _local_identity_hash: AddressHash,
-    tx: mpsc::Sender<DynLink>,
+    links_tx: mpsc::Sender<DynLink>,
+    data_tx: mpsc::Sender<(LinkId, Bytes)>,
     close_tx: mpsc::Sender<LinkId>,
     status_cache: LinkStatusCache,
 ) {
     tokio::spawn(async move {
         use rns_transport::destination::link::LinkEvent;
+        use std::collections::{HashMap, HashSet};
+        let mut identified: HashSet<LinkId> = HashSet::new();
+        // Key present: an active inbound link that is not identified yet.
+        let mut held: HashMap<LinkId, Vec<Bytes>> = HashMap::new();
         loop {
-            match link_rx.recv().await {
-                Ok(event) => {
-                    match event.event {
+            let item = tokio::select! {
+                biased;
+                ev = streams.links.recv() => match ev {
+                    Ok(event) => match event.event {
                         LinkEvent::Activated => {
-                            // Mirror the active state.
                             status_cache
                                 .write()
                                 .expect("poisoned")
                                 .insert(event.id, LinkStatus::Active);
-                            // Find the underlying Link so we can wrap it.
+                            if !identified.contains(&event.id) {
+                                held.entry(event.id).or_default();
+                            }
+                            None
+                        }
+                        LinkEvent::PeerIdentified(remote) => {
+                            if !identified.insert(event.id) {
+                                debug!(
+                                    link_id = ?event.id,
+                                    "inbound link identified again -- ignoring"
+                                );
+                                continue;
+                            }
+                            let queued =
+                                held.remove(&event.id).unwrap_or_default();
                             let link_arc = {
                                 let t = transport.lock().await;
                                 t.find_in_link(&event.id).await
                             };
                             let Some(link_arc) = link_arc else {
-                                warn!(
+                                debug!(
                                     link_id = ?event.id,
-                                    "Activated link not found in transport"
+                                    "identified inbound link not found in transport"
                                 );
                                 continue;
                             };
-                            match RealLink::from_inner(
+                            let real = RealLink::from_inner(
                                 link_arc,
+                                remote.address_hash,
                                 status_cache.clone(),
                                 transport.clone(),
                             )
-                            .await
+                            .await;
+                            debug!(
+                                link_id = ?event.id,
+                                peer = ?remote.address_hash,
+                                "inbound link identified"
+                            );
+                            if links_tx
+                                .send(Arc::new(real) as DynLink)
+                                .await
+                                .is_err()
                             {
-                                Ok(real) => {
-                                    if tx
-                                        .send(Arc::new(real) as DynLink)
-                                        .await
-                                        .is_err()
-                                    {
-                                        debug!(
-                                            "links bridge: receiver closed, exiting"
-                                        );
-                                        return;
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!(?e, "Failed to wrap activated link");
+                                debug!("inbound links bridge: receiver closed");
+                                return;
+                            }
+                            for data in queued {
+                                if data_tx.send((event.id, data)).await.is_err()
+                                {
+                                    debug!(
+                                        "inbound data bridge: receiver closed"
+                                    );
+                                    return;
                                 }
                             }
+                            None
                         }
                         LinkEvent::Closed => {
+                            identified.remove(&event.id);
+                            held.remove(&event.id);
                             status_cache
                                 .write()
                                 .expect("poisoned")
@@ -406,45 +474,143 @@ fn spawn_inbound_link_bridge(
                             // refcount is decremented and
                             // `peer_disconnect` fires on the last close.
                             if close_tx.send(event.id).await.is_err() {
-                                debug!(
-                                    "link-close bridge: receiver closed, exiting"
-                                );
+                                debug!("inbound close bridge: receiver closed");
                                 return;
                             }
+                            None
                         }
-                        LinkEvent::Data(_) => {
-                            // Small-packet data is mirrored into
-                            // `received_data_events` by the transport's
-                            // internal forwarder; let that bridge handle
-                            // it to avoid double-deliver.
-                        }
-                        LinkEvent::PeerIdentified(_) => {}
+                        // Small-packet data is mirrored into
+                        // `received_data_events` by the transport's
+                        // internal forwarder; the data arm handles it.
+                        LinkEvent::Data(_) => None,
+                    },
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!(n, "inbound link bridge lagged");
+                        None
                     }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        debug!("inbound link bridge closed");
+                        break;
+                    }
+                },
+                ev = streams.data.recv() => match ev {
+                    Ok(ev) => received_data_item(ev),
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!(n, "received-data bridge lagged");
+                        None
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        debug!("received-data bridge closed");
+                        break;
+                    }
+                },
+                ev = streams.resources.recv() => match ev {
+                    Ok(ev) => resource_item(ev),
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!(n, "resource bridge lagged");
+                        None
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        debug!("resource bridge closed");
+                        break;
+                    }
+                },
+            };
+            let Some((link_id, data)) = item else {
+                continue;
+            };
+            if let Some(queue) = held.get_mut(&link_id) {
+                if queue.len() < MAX_UNIDENTIFIED_DATA {
+                    queue.push(data);
+                } else {
+                    debug!(
+                        ?link_id,
+                        "data on unidentified inbound link -- dropping"
+                    );
                 }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(n, "inbound link bridge lagged");
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    debug!("inbound link bridge closed");
-                    break;
-                }
+                continue;
+            }
+            if data_tx.send((link_id, data)).await.is_err() {
+                debug!("inbound data bridge: receiver closed");
+                return;
             }
         }
     });
+}
+
+/// Map a `received_data_events` item to a data-router payload.
+///
+/// rns_transport's internal forwarder sets `ReceivedData.destination =
+/// link_id` for data received via a Link::Data event (`data_packet`
+/// traffic), so we can use that field directly as the LinkId.
+///
+/// **Important:** `received_data_events` also sees individual resource
+/// fragments (`PacketContext::Resource` and friends) — those must be
+/// filtered out, otherwise the data router would see fragments
+/// in addition to the assembled `ResourceEvent::Complete` payloads
+/// [`resource_item`] forwards. We let through only generic-data
+/// (`PacketContext::None`) packets — the framing the kitsune2 data
+/// router expects.
+fn received_data_item(ev: rns_transport::transport::ReceivedData) -> DataItem {
+    use rns_transport::packet::PacketContext;
+    if !matches!(ev.context, Some(PacketContext::None) | None) {
+        return None;
+    }
+    Some((ev.destination, Bytes::copy_from_slice(ev.data.as_slice())))
+}
+
+/// Map a `resource_events` item to a data-router payload. Only
+/// `ResourceEventKind::Complete` surfaces reassembled inbound payloads;
+/// `Progress` / `OutboundComplete` are ignored (for now).
+fn resource_item(ev: rns_transport::resource::ResourceEvent) -> DataItem {
+    use rns_transport::resource::ResourceEventKind;
+    match ev.kind {
+        ResourceEventKind::Complete(complete) => {
+            Some((ev.link_id, Bytes::from(complete.data)))
+        }
+        _ => None,
+    }
+}
+
+/// Send an RNS identify packet with our main identity on the outbound
+/// link `link_id`, so the remote can key us by our main identity.
+async fn identify_outbound_link(
+    transport: &SharedTransport,
+    identity: &PrivateIdentity,
+    link_id: LinkId,
+) -> K2Result<()> {
+    let t = transport.lock().await;
+    let link_arc = t.find_out_link(&link_id).await.ok_or_else(|| {
+        K2Error::other("activated outbound link not found in transport")
+    })?;
+    let packet = {
+        let link = link_arc.lock().await;
+        link.identify_packet(&link.identify_payload(identity))
+            .map_err(|e| {
+                K2Error::other(format!(
+                    "rns Link::identify_packet failed: {e:?}"
+                ))
+            })?
+    };
+    t.send_packet(packet).await;
+    Ok(())
 }
 
 /// Bridge `Transport::out_link_events` → status cache + close mpsc.
 ///
 /// Outbound links don't surface as new `DynLink`s (we already returned
 /// one from `link_to`), but we still need their state transitions to:
+/// - send our identify packet once the link is active,
 /// - update the per-link status cache so `RealLink::status()` can
 ///   reflect the live Active state without locking,
 /// - forward `Closed` to the link-close router for the same teardown
 ///   semantics inbound links get.
-fn spawn_outbound_link_status_bridge(
+fn spawn_outbound_link_bridge(
     mut link_rx: broadcast::Receiver<
         rns_transport::destination::link::LinkEventData,
     >,
+    transport: SharedTransport,
+    identity: PrivateIdentity,
     close_tx: mpsc::Sender<LinkId>,
     status_cache: LinkStatusCache,
 ) {
@@ -454,6 +620,21 @@ fn spawn_outbound_link_status_bridge(
             match link_rx.recv().await {
                 Ok(event) => match event.event {
                     LinkEvent::Activated => {
+                        // Identify before the status flips to Active:
+                        // kitsune2 sends its preflight only once the
+                        // status is Active, so the identify packet goes
+                        // out first.
+                        if let Err(e) = identify_outbound_link(
+                            &transport, &identity, event.id,
+                        )
+                        .await
+                        {
+                            info!(
+                                ?e,
+                                link_id = ?event.id,
+                                "could not identify on outbound link"
+                            );
+                        }
                         status_cache
                             .write()
                             .expect("poisoned")
@@ -478,85 +659,6 @@ fn spawn_outbound_link_status_bridge(
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     debug!("outbound link bridge closed");
-                    break;
-                }
-            }
-        }
-    });
-}
-
-/// Bridge `Transport::received_data_events` → our data mpsc.
-///
-/// rns_transport's internal forwarder sets `ReceivedData.destination =
-/// link_id` for data received via a Link::Data event (`data_packet`
-/// traffic), so we can use that field directly as the LinkId.
-///
-/// **Important:** `received_data_events` also sees individual resource
-/// fragments (`PacketContext::Resource` and friends) — those must be
-/// filtered out, otherwise the data router would see fragments
-/// in addition to the assembled `ResourceEvent::Complete` payloads
-/// the resource bridge forwards. We let through only generic-data
-/// (`PacketContext::None`) packets — the framing the kitsune2 data
-/// router expects.
-fn spawn_received_data_bridge(
-    mut rx: broadcast::Receiver<rns_transport::transport::ReceivedData>,
-    tx: mpsc::Sender<(LinkId, Bytes)>,
-) {
-    use rns_transport::packet::PacketContext;
-    tokio::spawn(async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    // Skip resource fragments — the resource bridge
-                    // delivers the reassembled whole.
-                    if !matches!(ev.context, Some(PacketContext::None) | None) {
-                        continue;
-                    }
-                    let link_id = ev.destination;
-                    let data = Bytes::copy_from_slice(ev.data.as_slice());
-                    if tx.send((link_id, data)).await.is_err() {
-                        debug!("received-data bridge: receiver closed");
-                        return;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(n, "received-data bridge lagged");
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    debug!("received-data bridge closed");
-                    break;
-                }
-            }
-        }
-    });
-}
-
-/// Bridge `Transport::resource_events` → our data mpsc. Only
-/// `ResourceEventKind::Complete` surfaces reassembled inbound payloads;
-/// `Progress` / `OutboundComplete` are ignored (for now).
-fn spawn_resource_bridge(
-    mut rx: broadcast::Receiver<rns_transport::resource::ResourceEvent>,
-    tx: mpsc::Sender<(LinkId, Bytes)>,
-) {
-    tokio::spawn(async move {
-        use rns_transport::resource::ResourceEventKind;
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if let ResourceEventKind::Complete(complete) = ev.kind {
-                        let link_id = ev.link_id;
-                        let data = Bytes::from(complete.data);
-                        if tx.send((link_id, data)).await.is_err() {
-                            debug!("resource bridge: receiver closed");
-                            return;
-                        }
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(n, "resource bridge lagged");
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    debug!("resource bridge closed");
                     break;
                 }
             }
@@ -601,12 +703,15 @@ impl Endpoint for RealEndpoint {
                 let t = self.transport.lock().await;
                 t.link(desc).await
             };
+            // The link proof is signed by the destination identity, so
+            // the peer is proven once the link is active.
             let real = RealLink::from_inner(
                 link_arc,
+                identity.address_hash,
                 self.link_status.clone(),
                 self.transport.clone(),
             )
-            .await?;
+            .await;
             Ok(Arc::new(real) as DynLink)
         })
     }
@@ -788,6 +893,10 @@ impl Destination for RealDestination {
 
 /// Real `Link` implementation. Caches immutable fields so trait
 /// methods can answer without acquiring the link's mutex.
+///
+/// `peer_hash` is the peer's main identity, proven by the stack: for
+/// an outbound link it is the identity the link proof is signed with;
+/// for an inbound link it comes from `LinkEvent::PeerIdentified`.
 pub(crate) struct RealLink {
     inner: Arc<TokioMutex<rns_transport::destination::link::Link>>,
     id: LinkId,
@@ -814,30 +923,30 @@ impl RealLink {
     /// fields once under the lock and seeding the status cache.
     async fn from_inner(
         inner: Arc<TokioMutex<rns_transport::destination::link::Link>>,
+        peer_hash: AddressHash,
         status_cache: LinkStatusCache,
         transport: SharedTransport,
-    ) -> K2Result<Self> {
-        let (id, peer_hash, local_dest_hash, status) = {
+    ) -> Self {
+        let (id, local_dest_hash, status) = {
             let link = inner.lock().await;
             let id = *link.id();
-            let peer_hash = link.peer_identity().address_hash;
             let local_dest_hash = link.destination().address_hash;
             let status = map_status(link.status());
-            (id, peer_hash, local_dest_hash, status)
+            (id, local_dest_hash, status)
         };
         status_cache
             .write()
             .expect("poisoned")
             .entry(id)
             .or_insert(status);
-        Ok(Self {
+        Self {
             inner,
             id,
             peer_hash,
             local_dest_hash,
             transport,
             status_cache,
-        })
+        }
     }
 }
 
@@ -859,13 +968,6 @@ impl Link for RealLink {
 
     fn peer_identity_hash(&self) -> AddressHash {
         self.peer_hash
-    }
-
-    fn peer_identity_proven(&self) -> bool {
-        // The LXMF-rs backend does not yet feed the proven identity
-        // (`LinkEvent::PeerIdentified`) into `peer_hash`, so the data
-        // router keeps its legacy re-key path for this backend.
-        false
     }
 
     fn local_destination_hash(&self) -> AddressHash {
@@ -907,12 +1009,15 @@ impl Link for RealLink {
     }
 
     fn close(&self) -> BoxFut<'_, K2Result<()>> {
-        // Only called by the data router for links with a proven peer
-        // identity, which this backend does not report yet.
+        // Sends the link-close packet (if the link can still send one)
+        // and drops the link from the transport. rns posts
+        // `LinkEvent::Closed`, which the bridges forward as usual.
         Box::pin(async move {
-            Err(K2Error::other(
-                "LXMF-rs backend: Link::close is not supported",
-            ))
+            let t = self.transport.lock().await;
+            t.teardown_link(&self.inner).await.map_err(|e| {
+                K2Error::other(format!("rns teardown_link failed: {e:?}"))
+            })?;
+            Ok(())
         })
     }
 }

@@ -22,8 +22,8 @@
 //!   handed to kitsune2 only when `LinkEvent::RemoteIdentified`
 //!   arrives; Beechat emits that event only after it verifies the
 //!   identify signature. Data that arrives on an inbound link before
-//!   then is held back. Both kinds of [`RealLink`] report
-//!   `peer_identity_proven() == true`.
+//!   then is held back. Both kinds of [`RealLink`] report the proven
+//!   identity from `peer_identity_hash()`.
 //! - `TransportConfig` in Beechat has no link-idle / link-proof timeout
 //!   setters; those values are compile-time constants in the crate.
 //!   Beechat-specific knobs (`set_retransmit`, `set_announce_forever`,
@@ -942,10 +942,6 @@ impl Link for RealLink {
 
     fn peer_identity_hash(&self) -> AddressHash {
         self.peer_hash
-    }
-
-    fn peer_identity_proven(&self) -> bool {
-        true
     }
 
     fn local_destination_hash(&self) -> AddressHash {

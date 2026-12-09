@@ -324,12 +324,10 @@ async fn data_router_buffer_cap_drops_excess() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn data_router_drains_buffered_frames_under_main_url_after_rekey() {
-    // Simulates the production race: remote's Preflight + Data arrive
-    // under the ephemeral peer URL, but carry a different main identity
-    // so the data router re-keys PeerState to the main URL. Any Data
-    // buffered before Preflight must drain under the main URL, not the
-    // ephemeral one.
+async fn data_router_drains_buffered_frames_under_main_url_after_preflight() {
+    // Simulates the production race: remote's Data arrives before its
+    // Preflight. The buffered Data must drain under the peer's main
+    // URL (the proven link identity) once the Preflight lands.
     let endpoint = FakeEndpoint::new();
     let (rec, hnd) = mk_handler();
     let state = RouterState::new(1024 * 1024, 30, 30);
@@ -343,18 +341,18 @@ async fn data_router_drains_buffered_frames_under_main_url_after_rekey() {
         endpoint.clone(),
         AddressHash::new([0u8; 16]),
     );
-    // Ephemeral peer hash is 0xbb; main identity is 0xaa.
-    let link = FakeLink::new(0x11, 0xbb, 0x77);
+    // The link proves main identity 0xaa.
+    let link = FakeLink::new(0x11, 0xaa, 0x77);
     endpoint.inject_link(link.clone()).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let data_rx = endpoint.recv_resource_data().await.unwrap();
     let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
 
-    // Buffer a Data frame first (arrives under ephemeral URL).
+    // Buffer a Data frame first.
     // Shape the inner as a K2Proto::Preflight so the recording handler
     // will observe the delivery when the drain runs.
-    let buffered_payload = Bytes::from_static(b"rekey-me");
+    let buffered_payload = Bytes::from_static(b"buffer-me");
     let buffered_k2proto = kitsune2_api::K2Proto {
         ty: kitsune2_api::K2WireType::Preflight as i32,
         data: buffered_payload.clone(),
@@ -370,8 +368,8 @@ async fn data_router_drains_buffered_frames_under_main_url_after_rekey() {
     endpoint.inject_data(link.id(), encoded_data).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    // Now Preflight with a different main identity → triggers re-key +
-    // drain under the main URL.
+    // Now the Preflight, claiming the proven identity → drain under the
+    // main URL.
     let inner = kitsune2_api::K2Proto {
         ty: kitsune2_api::K2WireType::Preflight as i32,
         data: Bytes::from_static(b"preflight-in"),
@@ -432,8 +430,8 @@ async fn data_router_flips_preflight_state_to_ready() {
     .encode_to_vec();
     let encoded = encode_frame(
         &ReticulumFrame::Preflight {
-            // A's main identity (0xbb in this fixture — same as the
-            // link's peer_identity_hash on B's side, so no re-keying).
+            // A's main identity (0xbb in this fixture — the link's
+            // proven peer_identity_hash on B's side).
             sender_main_identity: AddressHash::new([0xbb; 16]),
             payload: Bytes::from(inner),
         },
@@ -499,7 +497,7 @@ async fn data_router_rejects_preflight_claiming_other_identity_on_proven_link()
     let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
 
     // Peer A (0xaa) is linked and has completed its side of preflight.
-    let link_a = FakeLink::new_proven(0x11, 0xaa, 0x77);
+    let link_a = FakeLink::new(0x11, 0xaa, 0x77);
     endpoint.inject_link(link_a.clone()).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     endpoint
@@ -522,7 +520,7 @@ async fn data_router_rejects_preflight_claiming_other_identity_on_proven_link()
     let pf_a = *ps_a.preflight_state.lock().expect("poison");
 
     // Peer C (0xcc, proven) claims A's identity in its preflight.
-    let link_c = FakeLink::new_proven(0x22, 0xcc, 0x77);
+    let link_c = FakeLink::new(0x22, 0xcc, 0x77);
     endpoint.inject_link(link_c.clone()).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     endpoint
@@ -589,7 +587,7 @@ async fn data_router_accepts_matching_preflight_on_proven_link() {
     let data_rx = endpoint.recv_resource_data().await.unwrap();
     let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
 
-    let link = FakeLink::new_proven(0x11, 0xaa, 0x77);
+    let link = FakeLink::new(0x11, 0xaa, 0x77);
     endpoint.inject_link(link.clone()).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     endpoint
@@ -972,8 +970,8 @@ async fn data_router_reassembles_chunked_sequence() {
     let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
 
     // Bring the peer to preflight-Ready by delivering an inbound
-    // Preflight. The peer's main identity hash (0xbb) matches the
-    // ephemeral identity so no re-keying happens.
+    // Preflight. The claimed main identity (0xbb) matches the link's
+    // proven identity.
     let preflight_k2proto = kitsune2_api::K2Proto {
         ty: kitsune2_api::K2WireType::Preflight as i32,
         data: Bytes::from_static(b"preflight-in"),
@@ -1360,7 +1358,7 @@ async fn closing_replaced_link_keeps_the_replacement() {
         )
         .address_hash()
     };
-    let l2 = FakeLink::proven_from_hashes(
+    let l2 = FakeLink::from_hashes(
         AddressHash::new([0x31; 16]),
         a_hash,
         b_alpha_dest,
@@ -1614,9 +1612,9 @@ async fn dial_in_space_right_after_register_space_succeeds() {
     assert_eq!(outcome, kitsune2_api::DialOutcome::Connected);
 }
 
-/// Spoofing tests against the real Beechat stack over localhost TCP.
-#[cfg(feature = "backend-beechat")]
-mod beechat_identity {
+/// Spoofing tests against the real stack of the enabled backend
+/// (Beechat or LXMF-rs) over localhost TCP.
+mod real_identity {
     use super::*;
     use crate::routers::wait_for_link_active;
     use crate::{ReticulumInterfaceConfig, ReticulumNode};
@@ -1661,8 +1659,21 @@ mod beechat_identity {
     /// frame claims node A's main identity, while A already has a link
     /// and a completed preflight at B. B must reject C's preflight,
     /// leave A's PeerState alone, and attribute nothing from C to A.
+    #[cfg(feature = "backend-beechat")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn spoofed_preflight_identity_is_rejected() {
+        spoofed_preflight_identity_is_rejected_body().await;
+    }
+
+    /// LXMF-rs version of `spoofed_preflight_identity_is_rejected`: the
+    /// identity B checks against comes from `LinkEvent::PeerIdentified`.
+    #[cfg(all(feature = "backend-lxmf", not(feature = "backend-beechat")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spoofed_preflight_identity_is_rejected_lxmf() {
+        spoofed_preflight_identity_is_rejected_body().await;
+    }
+
+    async fn spoofed_preflight_identity_is_rejected_body() {
         let bind_b = format!("127.0.0.1:{}", next_port());
         let node_b = node(ReticulumInterfaceConfig::TcpServer {
             bind: bind_b.clone(),

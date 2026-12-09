@@ -432,3 +432,85 @@ async fn preflight_over_mdu_roundtrip_a_to_b() {
     drop(trans_a);
     drop(trans_b);
 }
+
+/// LXMF-rs version of `inbound_peer_known_after_remote_identified`
+/// (`two_node_beechat_data.rs`). B learns who A is from the identify
+/// packet A sends on its outbound link (`LinkEvent::PeerIdentified` at
+/// B): B connects to A under A's main URL from the start, the frame A
+/// sends surfaces at B under that URL, and B lists A as its one peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbound_peer_known_after_remote_identified_lxmf() {
+    let (tp_a, id_a) = make_rns_transport("node-a");
+    let (tp_b, id_b) = make_rns_transport("node-b");
+    wire_loopback(tp_a.clone(), tp_b.clone()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let node_a = ReticulumNode::from_rns_transport(tp_a.clone(), id_a.clone())
+        .await
+        .unwrap();
+    let node_b = ReticulumNode::from_rns_transport(tp_b.clone(), id_b.clone())
+        .await
+        .unwrap();
+
+    let h_a = Arc::new(RecHandler::default());
+    let h_b = Arc::new(RecHandler::default());
+    let dyn_a: DynTxHandler = h_a.clone();
+    let dyn_b: DynTxHandler = h_b.clone();
+
+    let cfg = k2_config();
+    let trans_a =
+        internal_testing::create_transport(cfg.clone(), dyn_a, node_a.clone())
+            .await
+            .unwrap();
+    let trans_b =
+        internal_testing::create_transport(cfg.clone(), dyn_b, node_b.clone())
+            .await
+            .unwrap();
+
+    let space = SpaceId::from(Bytes::from_static(b"lxmf-identify"));
+    let space_a = Arc::new(RecSpaceHandler::default());
+    let space_b = Arc::new(RecSpaceHandler::default());
+    let _ = trans_a.register_space_handler(space.clone(), space_a.clone());
+    let _ = trans_b.register_space_handler(space.clone(), space_b.clone());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let a_url = internal_testing::identity_hash_to_url(
+        &id_a.as_identity().address_hash,
+    )
+    .unwrap();
+    let b_url = internal_testing::identity_hash_to_url(
+        &id_b.as_identity().address_hash,
+    )
+    .unwrap();
+
+    trans_a
+        .send_space_notify(
+            b_url,
+            space.clone(),
+            Bytes::from_static(b"who am I"),
+        )
+        .await
+        .expect("send_space_notify");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while space_b.notifies.lock().unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for B's recv_space_notify"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let notifies = space_b.notifies.lock().unwrap().clone();
+    assert_eq!(notifies.len(), 1, "expected exactly one notify on B");
+    assert_eq!(notifies[0].0, a_url, "B attributes the frame to A's URL");
+
+    let connects = h_b.peer_connects.lock().unwrap().clone();
+    assert_eq!(connects, vec![a_url.clone()], "B connects to A's main URL");
+
+    let connected = trans_b.get_connected_peers().await.expect("peers");
+    assert_eq!(connected, vec![a_url], "B lists A as its one peer");
+
+    drop(trans_a);
+    drop(trans_b);
+}

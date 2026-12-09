@@ -269,12 +269,11 @@ async fn route_new_link(
 /// Kick off the outbound preflight exchange for a peer on the given link.
 ///
 /// Fetches preflight bytes from `handler.peer_connect(url)`, encodes a
-/// `ReticulumFrame::Preflight` (carrying our main identity so the
-/// receiver can re-key its `PeerState` under the URL kitsune2
-/// advertises in `AgentInfoSigned.url`), sends it over the link, and
-/// flips `local_sent`. If flipping `local_sent` now makes the peer
-/// ready (remote preflight already arrived), drains any buffered
-/// Data frames up to the handler.
+/// `ReticulumFrame::Preflight` (carrying our main identity, which the
+/// receiver checks against the identity the link proves), sends it
+/// over the link, and flips `local_sent`. If flipping `local_sent` now
+/// makes the peer ready (remote preflight already arrived), drains any
+/// buffered Data frames up to the handler.
 pub(crate) async fn start_preflight(
     peer_url: &Url,
     local_main_identity: AddressHash,
@@ -344,14 +343,8 @@ pub(crate) async fn start_preflight(
 /// dispatch them to the handler in FIFO order. Called from whichever
 /// task flipped the final bit of `PreflightState`.
 ///
-/// Dispatched under `peer_url`, which at the Preflight-arm call site
-/// is the *main* URL (proven, or after re-keying on links without a
-/// proven identity); at the `start_preflight` call
-/// site, re-keying has not happened yet (the remote preflight is what
-/// triggers it), so `peer_url` is still the ephemeral URL — but in
-/// that path nothing is queued yet anyway (the queue is only written
-/// in the data-router's Data arm, which runs on a `peer_state` that
-/// has already been re-keyed if a Preflight was seen).
+/// Dispatched under `peer_url`, the peer's main URL: every link is
+/// keyed by the main identity the Reticulum stack proves for it.
 async fn drain_pending_data(
     peer_url: &Url,
     peer_state: &Arc<PeerState>,
@@ -551,44 +544,21 @@ async fn route_data(
             sender_main_identity,
             payload,
         } => {
-            let main_peer_url = if entry.link.peer_identity_proven() {
-                // The link already proves who the peer is, and the
-                // PeerState is keyed by that identity. The frame's claim
-                // must agree with it.
-                if sender_main_identity != entry.link.peer_identity_hash() {
-                    reject_spoofed_preflight(
-                        link_id,
-                        &entry,
-                        sender_main_identity,
-                        state,
-                        handler,
-                    )
-                    .await;
-                    return Ok(());
-                }
-                peer_url
-            } else {
-                match rekey_to_unproven_preflight_identity(
-                    &peer_url,
+            // The link proves who the peer is, and the PeerState is
+            // keyed by that identity. The frame's claim must agree.
+            if sender_main_identity != entry.link.peer_identity_hash() {
+                reject_spoofed_preflight(
+                    link_id,
+                    &entry,
                     sender_main_identity,
                     state,
-                ) {
-                    Some(url) => url,
-                    None => return Ok(()),
-                }
-            };
-
-            // Re-fetch the PeerState from its (possibly new) key.
-            let peer_state_after = state
-                .peer_states
-                .read()
-                .expect("poisoned")
-                .get(&main_peer_url)
-                .cloned();
-            let ps = match peer_state_after {
-                Some(ps) => ps,
-                None => peer_state,
-            };
+                    handler,
+                )
+                .await;
+                return Ok(());
+            }
+            let main_peer_url = peer_url;
+            let ps = peer_state;
 
             handler.recv_data(main_peer_url.clone(), payload).await?;
             let (newly_ready, pf_after_recv) = {
@@ -681,60 +651,6 @@ async fn reject_spoofed_preflight(
         handler,
     )
     .await;
-}
-
-/// Legacy path for links without a proven peer identity (LXMF-rs
-/// backend until it reports `PeerIdentified`): re-key the `PeerState`
-/// and `link_registry` from the link's ephemeral URL to the main
-/// identity the `Preflight` frame claims, without verifying the claim.
-///
-/// Returns the URL to dispatch the preflight under, or `None` if the
-/// claimed identity is not a valid URL.
-fn rekey_to_unproven_preflight_identity(
-    peer_url: &Url,
-    sender_main_identity: AddressHash,
-    state: &RouterState,
-) -> Option<Url> {
-    // rns exposes the remote's *ephemeral* per-link identity, not
-    // their main identity. When the links router inserts the link into
-    // the registry + PeerState, it has to key by the ephemeral URL.
-    // That URL doesn't match the `AgentInfoSigned.url` kitsune2 knows
-    // for the peer, so the preflight frame carries the sender's main
-    // identity hash, and the PeerState is re-keyed under it.
-    let main_url = match identity_hash_to_url(&sender_main_identity) {
-        Ok(u) => u,
-        Err(e) => {
-            warn!(
-                ?e,
-                ?peer_url,
-                "data router: invalid main-identity hash in preflight"
-            );
-            return None;
-        }
-    };
-    if &main_url == peer_url {
-        return Some(main_url);
-    }
-    debug!(
-        ephemeral = %peer_url,
-        main = %main_url,
-        "data router: re-keying PeerState to main identity URL"
-    );
-    {
-        let mut states = state.peer_states.write().expect("poison");
-        if let Some(existing) = states.remove(peer_url) {
-            states.insert(main_url.clone(), existing);
-        }
-    }
-    {
-        let mut reg = state.link_registry.write().expect("poison");
-        for entry in reg.values_mut() {
-            if &entry.peer_url == peer_url {
-                entry.peer_url = main_url.clone();
-            }
-        }
-    }
-    Some(main_url)
 }
 
 /// Deliver a Data-frame payload to the handler, subject to the

@@ -212,9 +212,6 @@ mod tests {
         fn peer_identity_hash(&self) -> AddressHash {
             AddressHash::new([0u8; 16])
         }
-        fn peer_identity_proven(&self) -> bool {
-            false
-        }
         fn local_destination_hash(&self) -> AddressHash {
             AddressHash::new([0u8; 16])
         }
