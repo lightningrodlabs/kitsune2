@@ -174,11 +174,125 @@ async fn links_router_drops_link_for_unknown_destination() {
     );
 
     let link = FakeLink::new(0x11, 0xbb, 0x99);
-    endpoint.inject_link(link).await;
+    endpoint.inject_link(link.clone()).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     assert!(state.peer_states.read().unwrap().is_empty());
     assert!(state.link_registry.read().unwrap().is_empty());
+    assert!(
+        *link.closed.lock().expect("poison"),
+        "a link to an unknown destination should be closed"
+    );
+}
+
+/// Frames on a link that is never registered must not hold up frames
+/// on a registered link: the data router handles one frame at a time.
+#[tokio::test(flavor = "current_thread")]
+async fn unregistered_link_frames_do_not_delay_registered_links() {
+    let endpoint = FakeEndpoint::new();
+    let (rec, hnd) = mk_handler();
+    let state = RouterState::new(1024 * 1024, 30, 30);
+    state.register_dest(AddressHash::new([0x77; 16]), space("alpha"));
+
+    let links_rx = endpoint.recv_links().await.unwrap();
+    let _hl = spawn_links_router(
+        links_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+        AddressHash::new([0u8; 16]),
+    );
+    let link = FakeLink::new(0x11, 0xbb, 0x77);
+    endpoint.inject_link(link.clone()).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let data_rx = endpoint.recv_resource_data().await.unwrap();
+    let _hd = spawn_data_router(
+        data_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+    );
+
+    let stray = AddressHash::new([0x99; 16]);
+    for _ in 0..10 {
+        let frame =
+            encode_frame(&ReticulumFrame::Data(Bytes::from_static(b"x")), 1024)
+                .unwrap();
+        endpoint.inject_data(stray, frame).await;
+    }
+    let start = std::time::Instant::now();
+    endpoint
+        .inject_data(
+            link.id(),
+            preflight_frame(AddressHash::new([0xbb; 16]), b"pf"),
+        )
+        .await;
+    while rec.recvd.lock().expect("poison").is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "the registered link's frame was held up by the stray frames"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A frame that reaches the data router just before the links router
+/// registers its link is still delivered, in order with later frames.
+#[tokio::test(flavor = "current_thread")]
+async fn frame_before_link_registration_is_delivered() {
+    let endpoint = FakeEndpoint::new();
+    let (rec, hnd) = mk_handler();
+    let state = RouterState::new(1024 * 1024, 30, 30);
+    state.register_dest(AddressHash::new([0x77; 16]), space("alpha"));
+
+    let data_rx = endpoint.recv_resource_data().await.unwrap();
+    let _hd = spawn_data_router(
+        data_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+    );
+    let link = FakeLink::new(0x11, 0xbb, 0x77);
+    // Preflight, then a Data frame shaped so the handler records it.
+    endpoint
+        .inject_data(
+            link.id(),
+            preflight_frame(AddressHash::new([0xbb; 16]), b"first"),
+        )
+        .await;
+    let inner = kitsune2_api::K2Proto {
+        ty: kitsune2_api::K2WireType::Preflight as i32,
+        data: Bytes::from_static(b"second"),
+        space_id: None,
+        module_id: None,
+    }
+    .encode_to_vec();
+    endpoint
+        .inject_data(
+            link.id(),
+            encode_frame(&ReticulumFrame::Data(Bytes::from(inner)), 1024)
+                .unwrap(),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Only now does the links router see the link.
+    let links_rx = endpoint.recv_links().await.unwrap();
+    let _hl = spawn_links_router(
+        links_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+        AddressHash::new([0u8; 16]),
+    );
+    endpoint.inject_link(link.clone()).await;
+    wait_until("both frames delivered", || {
+        rec.recvd.lock().expect("poison").len() == 2
+    })
+    .await;
+    let recvd = rec.recvd.lock().expect("poison").clone();
+    assert_eq!(recvd[0].1, Bytes::from_static(b"first"));
+    assert_eq!(recvd[1].1, Bytes::from_static(b"second"));
 }
 
 #[tokio::test(flavor = "current_thread")]

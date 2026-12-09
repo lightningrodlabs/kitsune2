@@ -184,16 +184,20 @@ async fn route_new_link(
     let local_dest = link.local_destination_hash();
     let space_id = {
         let map = state.dest_hash_to_space.read().expect("poison");
-        match map.get(&local_dest).cloned() {
-            Some(s) => s,
-            None => {
-                warn!(
-                    ?local_dest,
-                    "Inbound link for unknown local destination -- dropping"
-                );
-                return;
-            }
+        map.get(&local_dest).cloned()
+    };
+    let Some(space_id) = space_id else {
+        // Nothing would route this link's frames, so close it rather
+        // than leave it open for the peer to send on.
+        debug!(
+            ?local_dest,
+            link_id = ?link.id(),
+            "inbound link for unknown local destination -- closing"
+        );
+        if let Err(e) = link.close().await {
+            debug!(?e, link_id = ?link.id(), "closing link failed");
         }
+        return;
     };
 
     let peer_hash = link.peer_identity_hash();
@@ -603,9 +607,93 @@ pub(crate) async fn send_over_link(
     Ok(())
 }
 
+/// How long the data router keeps frames for a link that is not
+/// registered yet. The backends hand a link to the links router before
+/// they release its data, but the two routers are separate tasks, so a
+/// frame can reach the data router first.
+pub(crate) const UNREGISTERED_LINK_GRACE: Duration = Duration::from_millis(400);
+
+/// How often the data router checks parked frames while it has any.
+const PARKED_FRAMES_POLL: Duration = Duration::from_millis(20);
+
+/// Most frames parked for one unregistered link.
+pub(crate) const MAX_PARKED_FRAMES_PER_LINK: usize = 16;
+
+/// Most unregistered links with parked frames.
+pub(crate) const MAX_PARKED_LINKS: usize = 64;
+
+/// Frames for links the links router has not registered yet, held
+/// without blocking frames for other links.
+#[derive(Default)]
+struct ParkedFrames {
+    /// Per link: when its first frame was parked, and its frames in
+    /// arrival order.
+    links: HashMap<LinkId, (Instant, Vec<Bytes>)>,
+}
+
+impl ParkedFrames {
+    fn is_empty(&self) -> bool {
+        self.links.is_empty()
+    }
+
+    /// Park `data` for `link_id`. Drops it if a cap is hit.
+    fn park(&mut self, link_id: LinkId, data: Bytes) {
+        if !self.links.contains_key(&link_id)
+            && self.links.len() >= MAX_PARKED_LINKS
+        {
+            debug!(
+                ?link_id,
+                "data router: too many unregistered links -- dropping frame"
+            );
+            return;
+        }
+        let (_, frames) = self
+            .links
+            .entry(link_id)
+            .or_insert_with(|| (Instant::now(), Vec::new()));
+        if frames.len() >= MAX_PARKED_FRAMES_PER_LINK {
+            debug!(
+                ?link_id,
+                "data router: too many frames for an unregistered link -- dropping"
+            );
+            return;
+        }
+        frames.push(data);
+    }
+
+    /// Take the frames of every parked link that is now registered,
+    /// and drop those of links parked longer than
+    /// [`UNREGISTERED_LINK_GRACE`].
+    fn take_ready(&mut self, registry: &LinkRegistry) -> Vec<(LinkId, Bytes)> {
+        let mut ready = Vec::new();
+        let reg = registry.read().expect("poison");
+        self.links.retain(|link_id, (since, frames)| {
+            if reg.contains_key(link_id) {
+                ready.extend(frames.drain(..).map(|f| (*link_id, f)));
+                return false;
+            }
+            if since.elapsed() >= UNREGISTERED_LINK_GRACE {
+                debug!(
+                    ?link_id,
+                    dropped = frames.len(),
+                    "data router: link still unregistered -- dropping its frames"
+                );
+                return false;
+            }
+            true
+        });
+        ready
+    }
+}
+
 /// Spawn the resource-data router. Consumes `(LinkId, Bytes)` events,
 /// decodes `ReticulumFrame` and dispatches to `TxImpHnd`. Requires an
 /// already-subscribed receiver.
+///
+/// A frame for a link that is not registered yet is parked (see
+/// [`UNREGISTERED_LINK_GRACE`]) and routed once the links router
+/// registers the link, before any later frame for it. Parked frames
+/// never hold up frames for registered links.
 ///
 /// `endpoint` sends the responses to agent info requests.
 pub(crate) fn spawn_data_router(
@@ -615,16 +703,66 @@ pub(crate) fn spawn_data_router(
     endpoint: DynEndpoint,
 ) -> AbortHandle {
     tokio::spawn(async move {
-        while let Some((link_id, data)) = rx.recv().await {
-            if let Err(e) =
-                route_data(&link_id, data, &state, &handler, &endpoint).await
-            {
-                warn!(?e, ?link_id, "data router: dispatch failed");
+        let mut parked = ParkedFrames::default();
+        loop {
+            let next = if parked.is_empty() {
+                rx.recv().await
+            } else {
+                tokio::select! {
+                    next = rx.recv() => next,
+                    _ = tokio::time::sleep(PARKED_FRAMES_POLL) => {
+                        for (link_id, data) in
+                            parked.take_ready(&state.link_registry)
+                        {
+                            dispatch(&link_id, data, &state, &handler, &endpoint)
+                                .await;
+                        }
+                        continue;
+                    }
+                }
+            };
+            let Some((link_id, data)) = next else {
+                break;
+            };
+            // Parked frames of a link registered meanwhile go first, so
+            // a link's frames keep their order.
+            if !parked.is_empty() {
+                for (id, frame) in parked.take_ready(&state.link_registry) {
+                    dispatch(&id, frame, &state, &handler, &endpoint).await;
+                }
+            }
+            let registered = state
+                .link_registry
+                .read()
+                .expect("poison")
+                .contains_key(&link_id);
+            if registered {
+                dispatch(&link_id, data, &state, &handler, &endpoint).await;
+            } else {
+                trace!(
+                    ?link_id,
+                    "data router: link not yet registered -- parking frame"
+                );
+                parked.park(link_id, data);
             }
         }
         debug!("data router: channel closed");
     })
     .abort_handle()
+}
+
+/// Route one frame, logging a failure. Failures come from what the
+/// peer sent or from a send back to it, so they are logged at debug.
+async fn dispatch(
+    link_id: &LinkId,
+    data: Bytes,
+    state: &RouterState,
+    handler: &Arc<TxImpHnd>,
+    endpoint: &DynEndpoint,
+) {
+    if let Err(e) = route_data(link_id, data, state, handler, endpoint).await {
+        debug!(?e, ?link_id, "data router: dispatch failed");
+    }
 }
 
 async fn route_data(
@@ -634,43 +772,20 @@ async fn route_data(
     handler: &Arc<TxImpHnd>,
     endpoint: &DynEndpoint,
 ) -> kitsune2_api::K2Result<()> {
-    // Resource transfers can complete before the links router has
-    // observed the matching `LinkEvent::Activated` and registered the
-    // link in `RouterState`. Both events come from the same rns
-    // Transport but flow through separate broadcast channels with
-    // independent receivers, so a tiny preflight Resource (a few
-    // bytes — single fragment + proof) can land in the data router
-    // before the links router has caught up. Retry a few times
-    // rather than dropping.
-    let mut peer_entry = None;
-    for attempt in 0..20 {
-        {
-            let reg = state.link_registry.read().expect("poison");
-            if let Some(entry) = reg.get(link_id) {
-                peer_entry = Some(entry.clone());
-                break;
-            }
-        }
-        if attempt == 0 {
-            trace!(
-                ?link_id,
-                "data router: link not yet registered, awaiting links router"
-            );
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    let entry = match peer_entry {
-        Some(entry) => entry,
-        None => {
-            let reg = state.link_registry.read().expect("poison");
-            let known: Vec<LinkId> = reg.keys().copied().collect();
-            warn!(
-                ?link_id,
-                ?known,
-                "data router: link still unknown after retries -- dropping"
-            );
-            return Ok(());
-        }
+    // The caller checked the registry, but the link may have been
+    // removed since.
+    let entry = state
+        .link_registry
+        .read()
+        .expect("poison")
+        .get(link_id)
+        .cloned();
+    let Some(entry) = entry else {
+        debug!(
+            ?link_id,
+            "data router: link no longer registered -- dropping"
+        );
+        return Ok(());
     };
     let peer_url = entry.peer_url.clone();
 

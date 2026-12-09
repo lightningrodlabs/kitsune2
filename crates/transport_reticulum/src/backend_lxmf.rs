@@ -422,6 +422,12 @@ fn spawn_inbound_bridge(
                             None
                         }
                         LinkEvent::PeerIdentified(remote) => {
+                            if held.was_evicted(&event.id) {
+                                // Already being closed by the link cap.
+                                // It stays unidentified, so its later
+                                // data is dropped, not passed on.
+                                continue;
+                            }
                             if !identified.insert(event.id) {
                                 debug!(
                                     link_id = ?event.id,
@@ -430,10 +436,6 @@ fn spawn_inbound_bridge(
                                 continue;
                             }
                             unidentified.remove(&event.id);
-                            if held.was_evicted(&event.id) {
-                                // Already being closed by the link cap.
-                                continue;
-                            }
                             let queued = held.release(&event.id);
                             let link_arc = {
                                 let t = transport.lock().await;
