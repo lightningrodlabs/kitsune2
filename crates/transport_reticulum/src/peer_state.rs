@@ -104,7 +104,7 @@ impl PeerState {
     /// Returns `true` if the frame was queued, `false` if the cap
     /// ([`MAX_PENDING_DATA_FRAMES`]) was hit and the caller should drop + warn.
     pub fn push_pending(&self, data: Bytes) -> bool {
-        let mut q = self.pending_data.lock().expect("poisoned");
+        let mut q = self.pending_data.lock().expect("poison");
         if q.len() >= MAX_PENDING_DATA_FRAMES {
             return false;
         }
@@ -114,7 +114,7 @@ impl PeerState {
 
     /// Drain all pending Data frames. Called once preflight becomes ready.
     pub fn drain_pending(&self) -> VecDeque<Bytes> {
-        std::mem::take(&mut *self.pending_data.lock().expect("poisoned"))
+        std::mem::take(&mut *self.pending_data.lock().expect("poison"))
     }
 
     /// Insert a link for a given space. A link already in that space's
@@ -156,7 +156,7 @@ impl PeerState {
     pub fn get_link(&self, space_id: &SpaceId) -> Option<DynLink> {
         self.links
             .lock()
-            .expect("poisoned")
+            .expect("poison")
             .get(space_id)
             .map(|ctx| ctx.link.clone())
     }
@@ -165,7 +165,7 @@ impl PeerState {
     pub fn any_link(&self) -> Option<DynLink> {
         self.links
             .lock()
-            .expect("poisoned")
+            .expect("poison")
             .values()
             .next()
             .map(|ctx| ctx.link.clone())
@@ -173,12 +173,12 @@ impl PeerState {
 
     /// Number of active per-space links.
     pub fn link_count(&self) -> usize {
-        self.links.lock().expect("poisoned").len()
+        self.links.lock().expect("poison").len()
     }
 
     /// Tear down all links.
     pub fn teardown_all_links(&self) {
-        let links = self.links.lock().expect("poisoned");
+        let links = self.links.lock().expect("poison");
         for ctx in links.values() {
             let _ = ctx.link.teardown();
         }

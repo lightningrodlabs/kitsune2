@@ -186,7 +186,7 @@ impl ReticulumNode {
     ) -> Option<Identity> {
         self.identity_cache
             .read()
-            .expect("poisoned")
+            .expect("poison")
             .get(hash)
             .copied()
     }
@@ -227,7 +227,7 @@ impl ReticulumNode {
     pub(crate) fn set_my_agent_info(&self, space_id: SpaceId, bytes: Bytes) {
         self.my_agent_infos
             .write()
-            .expect("poisoned")
+            .expect("poison")
             .insert(space_id, bytes);
     }
 
@@ -237,7 +237,7 @@ impl ReticulumNode {
     pub fn get_my_agent_info(&self, space_id: &SpaceId) -> Option<Bytes> {
         self.my_agent_infos
             .read()
-            .expect("poisoned")
+            .expect("poison")
             .get(space_id)
             .cloned()
     }
@@ -288,7 +288,7 @@ impl ReticulumNode {
     pub(crate) fn bind_space(&self, space_id: SpaceId, binding: PeerBinding) {
         self.peer_space_bindings
             .write()
-            .expect("poisoned")
+            .expect("poison")
             .insert(space_id, binding);
     }
 
@@ -299,7 +299,7 @@ impl ReticulumNode {
     ) -> Option<PeerBinding> {
         self.peer_space_bindings
             .read()
-            .expect("poisoned")
+            .expect("poison")
             .get(space_id)
             .cloned()
     }
@@ -308,7 +308,7 @@ impl ReticulumNode {
     pub(crate) fn unbind_space(&self, space_id: &SpaceId) {
         self.my_agent_infos
             .write()
-            .expect("poisoned")
+            .expect("poison")
             .remove(space_id);
         self.local_agent_infos
             .write()
@@ -316,7 +316,7 @@ impl ReticulumNode {
             .remove(space_id);
         self.peer_space_bindings
             .write()
-            .expect("poisoned")
+            .expect("poison")
             .remove(space_id);
     }
 
@@ -354,11 +354,11 @@ impl ReticulumNode {
 
         // Register in our maps.
         {
-            let mut dests = self.space_destinations.write().expect("poisoned");
+            let mut dests = self.space_destinations.write().expect("poison");
             dests.insert(space_id.clone(), dest.clone());
         }
         {
-            let mut hashes = self.space_name_hashes.write().expect("poisoned");
+            let mut hashes = self.space_name_hashes.write().expect("poison");
             hashes.insert(name_hash, Bytes::copy_from_slice(space_id));
         }
 
@@ -373,11 +373,11 @@ impl ReticulumNode {
 
     /// Unregister a space.
     pub(crate) fn unregister_space(&self, space_id: &SpaceId) {
-        let mut dests = self.space_destinations.write().expect("poisoned");
+        let mut dests = self.space_destinations.write().expect("poison");
         dests.remove(space_id);
         // Also remove from name hash map.
         let space_bytes = Bytes::copy_from_slice(space_id);
-        let mut hashes = self.space_name_hashes.write().expect("poisoned");
+        let mut hashes = self.space_name_hashes.write().expect("poison");
         hashes.retain(|_, v| *v != space_bytes);
         debug!(?space_id, "Unregistered Reticulum destination for space");
     }

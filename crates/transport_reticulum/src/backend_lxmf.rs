@@ -414,7 +414,7 @@ fn spawn_inbound_bridge(
                         LinkEvent::Activated => {
                             status_cache
                                 .write()
-                                .expect("poisoned")
+                                .expect("poison")
                                 .insert(event.id, LinkStatus::Active);
                             if !identified.contains(&event.id) {
                                 unidentified.insert(event.id);
@@ -483,7 +483,7 @@ fn spawn_inbound_bridge(
                             held.remove(&event.id);
                             status_cache
                                 .write()
-                                .expect("poisoned")
+                                .expect("poison")
                                 .insert(event.id, LinkStatus::Closed);
                             // Forward to the close router so the peer
                             // refcount is decremented and
@@ -658,13 +658,13 @@ fn spawn_outbound_link_bridge(
                         }
                         status_cache
                             .write()
-                            .expect("poisoned")
+                            .expect("poison")
                             .insert(event.id, LinkStatus::Active);
                     }
                     LinkEvent::Closed => {
                         status_cache
                             .write()
-                            .expect("poisoned")
+                            .expect("poison")
                             .insert(event.id, LinkStatus::Closed);
                         if close_tx.send(event.id).await.is_err() {
                             debug!(
@@ -957,7 +957,7 @@ impl RealLink {
         };
         status_cache
             .write()
-            .expect("poisoned")
+            .expect("poison")
             .entry(id)
             .or_insert(status);
         Self {
@@ -1000,7 +1000,7 @@ impl Link for RealLink {
         // link event bridges. No lock contention with rns internals.
         self.status_cache
             .read()
-            .expect("poisoned")
+            .expect("poison")
             .get(&self.id)
             .copied()
             .unwrap_or(LinkStatus::Pending)

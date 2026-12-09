@@ -130,19 +130,19 @@ impl RouterState {
     ) {
         self.dest_hash_to_space
             .write()
-            .expect("poisoned")
+            .expect("poison")
             .insert(dest_hash, space_id);
     }
 
     pub(crate) fn unregister_space(&self, space_id: &SpaceId) {
         self.dest_hash_to_space
             .write()
-            .expect("poisoned")
+            .expect("poison")
             .retain(|_, v| v != space_id);
         // Also drop any links for that space.
         self.link_registry
             .write()
-            .expect("poisoned")
+            .expect("poison")
             .retain(|_, entry| &entry.space_id != space_id);
     }
 }
@@ -182,7 +182,7 @@ async fn route_new_link(
     // Map the local destination hash back to a SpaceId.
     let local_dest = link.local_destination_hash();
     let space_id = {
-        let map = state.dest_hash_to_space.read().expect("poisoned");
+        let map = state.dest_hash_to_space.read().expect("poison");
         match map.get(&local_dest).cloned() {
             Some(s) => s,
             None => {
@@ -206,7 +206,7 @@ async fn route_new_link(
 
     // Insert into PeerState.
     let (peer_state, created_new) = {
-        let mut states = state.peer_states.write().expect("poisoned");
+        let mut states = state.peer_states.write().expect("poison");
         let exists = states.contains_key(&peer_url);
         let entry = states
             .entry(peer_url.clone())
@@ -328,7 +328,7 @@ pub(crate) async fn ensure_link(
 
     // Get (or create) an outbound link for this (peer, space).
     let (peer_state, created_new) = {
-        let mut states = state.peer_states.write().expect("poisoned");
+        let mut states = state.peer_states.write().expect("poison");
         let exists = states.contains_key(remote_url);
         let entry = states
             .entry(remote_url.clone())
@@ -373,7 +373,7 @@ pub(crate) async fn ensure_link(
         link_count,
         "[pf] outbound link registered"
     );
-    state.link_registry.write().expect("poisoned").insert(
+    state.link_registry.write().expect("poison").insert(
         link.id(),
         RegisteredLink {
             peer_url: remote_url.clone(),
@@ -440,7 +440,7 @@ pub(crate) async fn start_preflight(
     // the state machine to remain in a retryable shape rather than
     // permanently stuck.
     {
-        let pf = peer_state.preflight_state.lock().expect("poisoned");
+        let pf = peer_state.preflight_state.lock().expect("poison");
         if pf.local_sent {
             trace!(?peer_url, "preflight already sent");
             return Ok(());
@@ -458,7 +458,7 @@ pub(crate) async fn start_preflight(
     // Send succeeded — now commit the state flip and see if we just
     // completed preflight (remote's frame may have arrived already).
     let (newly_ready, pf_after_local_sent) = {
-        let mut pf = peer_state.preflight_state.lock().expect("poisoned");
+        let mut pf = peer_state.preflight_state.lock().expect("poison");
         if pf.local_sent {
             // Another caller won the race between our lock release
             // above and this one. They'll handle the post-send bits.
@@ -644,7 +644,7 @@ async fn route_data(
     let mut peer_entry = None;
     for attempt in 0..20 {
         {
-            let reg = state.link_registry.read().expect("poisoned");
+            let reg = state.link_registry.read().expect("poison");
             if let Some(entry) = reg.get(link_id) {
                 peer_entry = Some(entry.clone());
                 break;
@@ -661,7 +661,7 @@ async fn route_data(
     let entry = match peer_entry {
         Some(entry) => entry,
         None => {
-            let reg = state.link_registry.read().expect("poisoned");
+            let reg = state.link_registry.read().expect("poison");
             let known: Vec<LinkId> = reg.keys().copied().collect();
             warn!(
                 ?link_id,
@@ -674,7 +674,7 @@ async fn route_data(
     let peer_url = entry.peer_url.clone();
 
     let peer_state = {
-        let states = state.peer_states.read().expect("poisoned");
+        let states = state.peer_states.read().expect("poison");
         match states.get(&peer_url) {
             Some(s) => s.clone(),
             None => {
@@ -712,7 +712,7 @@ async fn route_data(
 
             handler.recv_data(main_peer_url.clone(), payload).await?;
             let (newly_ready, pf_after_recv) = {
-                let mut pf = ps.preflight_state.lock().expect("poisoned");
+                let mut pf = ps.preflight_state.lock().expect("poison");
                 let was_ready = pf.is_ready();
                 pf.remote_received = true;
                 (!was_ready && pf.is_ready(), *pf)
@@ -849,7 +849,7 @@ async fn dispatch_data_frame(
     let ready = peer_state
         .preflight_state
         .lock()
-        .expect("poisoned")
+        .expect("poison")
         .is_ready();
     if !ready {
         if peer_state.push_pending(bytes) {
@@ -890,18 +890,14 @@ pub(crate) async fn remove_link(
     );
     state.agent_info_requests.drop_link(link_id);
 
-    let entry = state
-        .link_registry
-        .write()
-        .expect("poisoned")
-        .remove(link_id);
+    let entry = state.link_registry.write().expect("poison").remove(link_id);
     let (peer_url, space_id) = match entry {
         Some(e) => (e.peer_url, e.space_id),
         None => return,
     };
 
     let (last_link, drop_peer, remaining_count) = {
-        let states = state.peer_states.read().expect("poisoned");
+        let states = state.peer_states.read().expect("poison");
         match states.get(&peer_url) {
             Some(ps) => match ps.remove_link(&space_id, link_id) {
                 LinkRemoval::Removed { last_link } => {
@@ -932,11 +928,7 @@ pub(crate) async fn remove_link(
     );
 
     if last_link && drop_peer {
-        state
-            .peer_states
-            .write()
-            .expect("poisoned")
-            .remove(&peer_url);
+        state.peer_states.write().expect("poison").remove(&peer_url);
         info!(%peer_url, "[pf] PeerState dropped (last link closed)");
         handler.peer_disconnect(peer_url, reason);
     }
@@ -967,7 +959,7 @@ pub(crate) async fn wait_for_preflight_ready(
         if peer_state
             .preflight_state
             .lock()
-            .expect("poisoned")
+            .expect("poison")
             .is_ready()
         {
             return Ok(());

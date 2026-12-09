@@ -68,12 +68,12 @@ pub(crate) fn get_or_init_send_state(
     link_id: LinkId,
 ) -> Arc<LinkChunkState> {
     {
-        let map = states.read().expect("poisoned");
+        let map = states.read().expect("poison");
         if let Some(s) = map.get(&link_id) {
             return s.clone();
         }
     }
-    let mut map = states.write().expect("poisoned");
+    let mut map = states.write().expect("poison");
     map.entry(link_id)
         .or_insert_with(|| Arc::new(LinkChunkState::new()))
         .clone()
@@ -276,7 +276,7 @@ pub(crate) fn ingest_fragment(
         return IngestResult::Rejected;
     }
 
-    let mut map = states.write().expect("poisoned");
+    let mut map = states.write().expect("poison");
     let link_state = map.entry(*link_id).or_default();
 
     // Decide whether to start a new in-flight sequence, or continue
@@ -363,7 +363,7 @@ pub(crate) fn sweep_expired(
     now: Instant,
     timeout: std::time::Duration,
 ) -> usize {
-    let mut map = states.write().expect("poisoned");
+    let mut map = states.write().expect("poison");
     let mut evicted = 0;
     for (link_id, link_state) in map.iter_mut() {
         if let Some(inf) = link_state.inflight.as_ref()
@@ -391,8 +391,8 @@ pub(crate) fn drop_link(
     recv: &RecvChunkStates,
     link_id: &LinkId,
 ) {
-    send.write().expect("poisoned").remove(link_id);
-    recv.write().expect("poisoned").remove(link_id);
+    send.write().expect("poison").remove(link_id);
+    recv.write().expect("poison").remove(link_id);
 }
 
 #[cfg(test)]

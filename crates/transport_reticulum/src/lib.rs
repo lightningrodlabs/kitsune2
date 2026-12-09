@@ -510,7 +510,7 @@ impl ReticulumTransport {
 
 impl TxImp for ReticulumTransport {
     fn url(&self) -> Option<Url> {
-        self.local_url.read().expect("poisoned").clone()
+        self.local_url.read().expect("poison").clone()
     }
 
     fn disconnect(
@@ -522,7 +522,7 @@ impl TxImp for ReticulumTransport {
             .router_state
             .peer_states
             .write()
-            .expect("poisoned")
+            .expect("poison")
             .remove(&peer)
         {
             state.teardown_all_links();
@@ -531,7 +531,7 @@ impl TxImp for ReticulumTransport {
         self.router_state
             .link_registry
             .write()
-            .expect("poisoned")
+            .expect("poison")
             .retain(|_, entry| entry.peer_url != peer);
         Box::pin(async {})
     }
@@ -622,7 +622,7 @@ impl TxImp for ReticulumTransport {
                 .router_state
                 .peer_states
                 .read()
-                .expect("poisoned")
+                .expect("poison")
                 .keys()
                 .cloned()
                 .collect())
@@ -632,8 +632,7 @@ impl TxImp for ReticulumTransport {
     fn dump_network_stats(&self) -> BoxFut<'_, K2Result<TransportStats>> {
         Box::pin(async move {
             let mut peer_urls = Vec::new();
-            if let Some(url) = self.local_url.read().expect("poisoned").clone()
-            {
+            if let Some(url) = self.local_url.read().expect("poison").clone() {
                 peer_urls.push(url);
             }
 
@@ -641,7 +640,7 @@ impl TxImp for ReticulumTransport {
             // assemble stats without holding it.
             let peer_snapshot: Vec<(Url, Arc<PeerState>)> = {
                 let states =
-                    self.router_state.peer_states.read().expect("poisoned");
+                    self.router_state.peer_states.read().expect("poison");
                 states
                     .iter()
                     .map(|(u, ps)| (u.clone(), ps.clone()))
@@ -660,7 +659,7 @@ impl TxImp for ReticulumTransport {
                     continue;
                 }
                 let ready =
-                    ps.preflight_state.lock().expect("poisoned").is_ready();
+                    ps.preflight_state.lock().expect("poison").is_ready();
                 if !ready {
                     // Skip mid-setup peers so a "ready" count is
                     // meaningful, but also log so we can see stuck
@@ -721,7 +720,7 @@ impl TxImp for ReticulumTransport {
                     );
                     space_tasks
                         .lock()
-                        .expect("poisoned")
+                        .expect("poison")
                         .entry(space_id.clone())
                         .or_default()
                         .push(h);
@@ -742,7 +741,7 @@ impl TxImp for ReticulumTransport {
         let node = self.node.clone();
         // Abort any per-space tasks we spawned.
         if let Some(tasks) =
-            self.space_tasks.lock().expect("poisoned").remove(&space_id)
+            self.space_tasks.lock().expect("poison").remove(&space_id)
         {
             for h in tasks {
                 h.abort();

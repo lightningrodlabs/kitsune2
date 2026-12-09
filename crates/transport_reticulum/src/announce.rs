@@ -87,16 +87,14 @@ pub fn spawn_announce_listener(
                     // Update the identity cache with every announce.
                     let addr_hash = announce.identity.address_hash;
                     {
-                        let mut cache =
-                            identity_cache.write().expect("poisoned");
+                        let mut cache = identity_cache.write().expect("poison");
                         cache.insert(addr_hash, announce.identity);
                     }
 
                     // Check if this announce is for a space we've joined.
                     // Drop the read guard before awaiting.
                     let matched_space = {
-                        let hashes =
-                            space_name_hashes.read().expect("poisoned");
+                        let hashes = space_name_hashes.read().expect("poison");
                         filter_announce_by_space(&announce, &hashes)
                     };
                     if let Some(space_bytes) = matched_space {

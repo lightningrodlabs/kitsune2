@@ -441,7 +441,7 @@ fn spawn_inbound_link_bridge(
                     LinkEvent::Activated => {
                         status_cache
                             .write()
-                            .expect("poisoned")
+                            .expect("poison")
                             .insert(event.id, LinkStatus::Active);
                     }
                     LinkEvent::RemoteIdentified(remote) => {
@@ -514,7 +514,7 @@ fn spawn_inbound_link_bridge(
                         held.remove(&event.id);
                         status_cache
                             .write()
-                            .expect("poisoned")
+                            .expect("poison")
                             .insert(event.id, LinkStatus::Closed);
                         if close_tx.send(event.id).await.is_err() {
                             debug!("inbound close bridge: receiver closed");
@@ -606,7 +606,7 @@ fn spawn_outbound_link_bridge(
                         }
                         status_cache
                             .write()
-                            .expect("poisoned")
+                            .expect("poison")
                             .insert(event.id, LinkStatus::Active);
                     }
                     LinkEvent::Data(payload) => {
@@ -619,7 +619,7 @@ fn spawn_outbound_link_bridge(
                     LinkEvent::Closed => {
                         status_cache
                             .write()
-                            .expect("poisoned")
+                            .expect("poison")
                             .insert(event.id, LinkStatus::Closed);
                         if close_tx.send(event.id).await.is_err() {
                             debug!("outbound close bridge: receiver closed");
@@ -912,7 +912,7 @@ impl RealLink {
         };
         status_cache
             .write()
-            .expect("poisoned")
+            .expect("poison")
             .entry(id)
             .or_insert(status);
         Self {
@@ -955,7 +955,7 @@ impl Link for RealLink {
         // link event bridges. No contention with Beechat internals.
         self.status_cache
             .read()
-            .expect("poisoned")
+            .expect("poison")
             .get(&self.id)
             .copied()
             .unwrap_or(LinkStatus::Pending)
