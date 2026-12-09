@@ -122,7 +122,7 @@ async fn two_transports_exchange_announces() {
     // A registers a destination and announces.
     let name = DestinationName::new("kitsune2", "test-space");
     let dest = {
-        let mut tp = tp_a.lock().await;
+        let tp = tp_a.lock().await;
         tp.add_destination(id_a.clone(), name).await
     };
     let expected_hash = dest.lock().await.desc.address_hash;
@@ -169,7 +169,7 @@ async fn destination_hash_matches_offline_derivation() {
     cfg.set_link_proof_timeout_secs(5);
     let tp = Transport::new(cfg);
     let dest = {
-        let mut tp_guard =
+        let tp_guard =
             Transport::new(TransportConfig::new("owner", &identity, true));
         tp_guard.add_destination(identity.clone(), name).await
     };

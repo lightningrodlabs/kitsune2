@@ -92,8 +92,10 @@ rand = "0.10.1"
 # used by the Reticulum transport for key generation.
 rand_core = "0.6"
 # Reticulum network stack implementation (LXMF-rs — the `backend-lxmf`
-# arm of `kitsune2_transport_reticulum`).
-reticulum-rs-transport = "0.2.0"
+# arm of `kitsune2_transport_reticulum`). Patched below to the LRL fork
+# of 0.17.0, which pins rusqlite 0.37 so it shares libsqlite3-sys 0.35
+# with holochain 0.7.
+reticulum-rs-transport = "0.17.0"
 # compression for transport_reticulum announce app_data (real kitsune2
 # AgentInfoSigned JSON doesn't fit in the ~316-byte app_data budget).
 flate2 = "1.0"
@@ -182,4 +184,4 @@ yaml_serde = "0.10"
 jsonschema = "0.55"
 
 [patch.crates-io]
-reticulum-rs-transport = { git = "https://github.com/lightningrodlabs/LXMF-rs", branch = "udp-multicast" }
+reticulum-rs-transport = { path = "../LXMF-rs-lrl-retic/crates/libs/rns-transport" }

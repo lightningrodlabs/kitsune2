@@ -418,6 +418,7 @@ fn spawn_inbound_link_bridge(
                             // internal forwarder; let that bridge handle
                             // it to avoid double-deliver.
                         }
+                        LinkEvent::PeerIdentified(_) => {}
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -470,7 +471,7 @@ fn spawn_outbound_link_status_bridge(
                             return;
                         }
                     }
-                    LinkEvent::Data(_) => {}
+                    LinkEvent::Data(_) | LinkEvent::PeerIdentified(_) => {}
                 },
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     warn!(n, "outbound link bridge lagged");
@@ -571,7 +572,7 @@ impl Endpoint for RealEndpoint {
         Box::pin(async move {
             let identity = self.identity.clone();
             let dest_arc = {
-                let mut t = self.transport.lock().await;
+                let t = self.transport.lock().await;
                 t.add_destination(identity, name).await
             };
             // The destination needs a handle to the Transport so its

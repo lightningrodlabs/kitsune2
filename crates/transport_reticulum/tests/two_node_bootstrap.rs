@@ -241,7 +241,7 @@ async fn announce_flows_through_real_endpoint_and_bootstrap_drain() {
     let space_hash: String = space.iter().map(|b| format!("{b:02x}")).collect();
     let name = DestinationName::new("kitsune2", &space_hash);
     let dest_a = {
-        let mut tp = tp_a.lock().await;
+        let tp = tp_a.lock().await;
         tp.add_destination(id_a.clone(), name).await
     };
 
