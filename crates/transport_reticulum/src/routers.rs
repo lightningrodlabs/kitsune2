@@ -725,7 +725,26 @@ async fn route_data(
             let main_peer_url = peer_url;
             let ps = peer_state;
 
-            handler.recv_data(main_peer_url.clone(), payload).await?;
+            if let Err(e) =
+                handler.recv_data(main_peer_url.clone(), payload).await
+            {
+                // As transport_iroh does: a rejected preflight ends the
+                // connection, so the peer does not stay half connected.
+                debug!(
+                    ?e,
+                    peer_url = %main_peer_url,
+                    ?link_id,
+                    "[pf] preflight rejected -- closing link"
+                );
+                close_and_remove_link(
+                    &entry.link,
+                    format!("preflight rejected: {e}"),
+                    state,
+                    handler,
+                )
+                .await;
+                return Ok(());
+            }
             let (newly_ready, pf_after_recv) = {
                 let mut pf = ps.preflight_state.lock().expect("poison");
                 let was_ready = pf.is_ready();
@@ -827,16 +846,28 @@ async fn reject_spoofed_preflight(
         ?link_id,
         "[pf] preflight claims a different identity than the link proves -- closing link"
     );
-    if let Err(e) = entry.link.close().await {
-        debug!(?e, ?link_id, "closing link after rejected preflight failed");
-    }
-    remove_link(
-        link_id,
-        Some("preflight identity does not match the link identity".into()),
+    close_and_remove_link(
+        &entry.link,
+        "preflight identity does not match the link identity".into(),
         state,
         handler,
     )
     .await;
+}
+
+/// Close `link` and remove it as [`remove_link`] does, passing `reason`
+/// on to `peer_disconnect` if it was the peer's last link.
+pub(crate) async fn close_and_remove_link(
+    link: &DynLink,
+    reason: String,
+    state: &RouterState,
+    handler: &Arc<TxImpHnd>,
+) {
+    let link_id = link.id();
+    if let Err(e) = link.close().await {
+        debug!(?e, ?link_id, "closing link failed");
+    }
+    remove_link(&link_id, Some(reason), state, handler).await;
 }
 
 /// Deliver a Data-frame payload to the handler, subject to the

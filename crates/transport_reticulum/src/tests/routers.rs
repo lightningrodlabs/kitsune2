@@ -33,6 +33,8 @@ pub(super) struct RecordingHandler {
     recvd: Mutex<Vec<(Url, Bytes)>>,
     /// The bytes to return from `preflight_gather_outgoing`.
     outgoing_preflight: Bytes,
+    /// `preflight_validate_incoming` rejects every preflight.
+    reject_incoming_preflight: bool,
 }
 
 impl TxBaseHandler for RecordingHandler {
@@ -63,6 +65,11 @@ impl TxHandler for RecordingHandler {
         // `recv_data` funnels K2WireType::Preflight frames through
         // here, so tests that assert on delivered payloads record
         // here.
+        if self.reject_incoming_preflight {
+            return Box::pin(async move {
+                Err(kitsune2_api::K2Error::other("preflight rejected"))
+            });
+        }
         self.recvd.lock().unwrap().push((peer_url, data));
         Box::pin(async move { Ok(()) })
     }
@@ -659,6 +666,69 @@ async fn data_router_rejects_preflight_claiming_other_identity_on_proven_link()
     let disconnects = rec.peer_disconnects.lock().expect("poison").clone();
     assert_eq!(disconnects.len(), 1);
     assert_eq!(disconnects[0].0, url_c);
+}
+
+/// A preflight the handler rejects closes the link and removes the
+/// peer, as transport_iroh closes the connection: no connected peer
+/// and no open link stay behind.
+#[tokio::test(flavor = "current_thread")]
+async fn data_router_closes_link_when_preflight_is_rejected() {
+    let endpoint = FakeEndpoint::new();
+    let rec = Arc::new(RecordingHandler {
+        outgoing_preflight: Bytes::from_static(b"preflight-out"),
+        reject_incoming_preflight: true,
+        ..Default::default()
+    });
+    let dyn_handler: DynTxHandler = rec.clone();
+    let hnd = TxImpHnd::new(dyn_handler);
+    let state = RouterState::new(1024 * 1024, 30, 30);
+    state.register_dest(AddressHash::new([0x77; 16]), space("alpha"));
+
+    let links_rx = endpoint.recv_links().await.unwrap();
+    let _hl = spawn_links_router(
+        links_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+        AddressHash::new([0u8; 16]),
+    );
+    let data_rx = endpoint.recv_resource_data().await.unwrap();
+    let _hd = spawn_data_router(
+        data_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+    );
+
+    let link = FakeLink::new(0x11, 0xbb, 0x77);
+    endpoint.inject_link(link.clone()).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    endpoint
+        .inject_data(
+            link.id(),
+            preflight_frame(AddressHash::new([0xbb; 16]), b"rejected"),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let url_b = identity_hash_to_url(&AddressHash::new([0xbb; 16])).unwrap();
+    assert!(
+        *link.closed.lock().expect("poison"),
+        "link should be closed"
+    );
+    assert!(state.link_registry.read().expect("poison").is_empty());
+    assert!(
+        !state
+            .peer_states
+            .read()
+            .expect("poison")
+            .contains_key(&url_b),
+        "the peer should not stay connected"
+    );
+    let disconnects = rec.peer_disconnects.lock().expect("poison").clone();
+    assert_eq!(disconnects.len(), 1);
+    assert_eq!(disconnects[0].0, url_b);
+    assert!(disconnects[0].1.is_some(), "the reason should be passed on");
 }
 
 /// On a link with a proven peer identity, a Preflight frame whose claim
