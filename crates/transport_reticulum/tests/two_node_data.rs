@@ -36,8 +36,6 @@ use kitsune2_api::{
     BoxFut, DynTxHandler, K2Result, SpaceId, TxBaseHandler, TxHandler,
     TxSpaceHandler, Url,
 };
-#[allow(unused_imports)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 use kitsune2_transport_reticulum::{
     ReticulumInterfaceConfig, ReticulumNode, ReticulumTransportConfig,
     internal_testing,
@@ -46,6 +44,8 @@ use rand_core::OsRng;
 use rns_transport::identity::PrivateIdentity;
 use rns_transport::iface::{IfaceSource, RxMessage, TxMessage};
 use rns_transport::transport::{Transport as RnsTransport, TransportConfig};
+#[allow(unused_imports)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Mutex as TokioMutex;
@@ -114,6 +114,12 @@ impl TxSpaceHandler for RecSpaceHandler {
     }
     fn is_any_agent_at_url_blocked(&self, _peer_url: &Url) -> K2Result<bool> {
         Ok(false)
+    }
+    // These tests exercise the transport, not access decisions, so every
+    // peer counts as granted (the kitsune2 access gate would otherwise
+    // drop non-preflight frames from ungranted peers).
+    fn is_access_granted(&self, _peer_url: &Url) -> K2Result<bool> {
+        Ok(true)
     }
     fn has_local_agents(&self) -> BoxFut<'_, K2Result<bool>> {
         Box::pin(async { Ok(true) })
@@ -405,8 +411,16 @@ async fn preflight_over_mdu_roundtrip_a_to_b() {
     // fragment/reassemble/proof pipeline.
     let a_rx = h_a.incoming_preflight.lock().unwrap().clone();
     let b_rx = h_b.incoming_preflight.lock().unwrap().clone();
-    assert_eq!(a_rx.len(), 1, "A should have validated exactly one preflight");
-    assert_eq!(b_rx.len(), 1, "B should have validated exactly one preflight");
+    assert_eq!(
+        a_rx.len(),
+        1,
+        "A should have validated exactly one preflight"
+    );
+    assert_eq!(
+        b_rx.len(),
+        1,
+        "B should have validated exactly one preflight"
+    );
     assert_eq!(a_rx[0], pf_from_b, "A must receive B's 500-byte preflight");
     assert_eq!(b_rx[0], pf_from_a, "B must receive A's 500-byte preflight");
 

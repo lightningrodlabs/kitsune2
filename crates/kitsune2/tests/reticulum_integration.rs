@@ -17,11 +17,11 @@
 
 #![cfg(feature = "transport-reticulum")]
 
-use bytes::Bytes;
 use kitsune2::reticulum_builder;
 use kitsune2_api::{
-    BoxFut, Config, DhtArc, DynKitsune, DynSpace, DynSpaceHandler, K2Result,
-    KitsuneHandler, LocalAgent, OpId, SpaceHandler, SpaceId, Timestamp,
+    BoxFut, Config, DhtArc, DynKitsune, DynSpace, DynSpaceHandler, IncomingOp,
+    K2Result, KitsuneHandler, LocalAgent, OpId, SpaceHandler, SpaceId,
+    Timestamp,
 };
 use kitsune2_core::{Ed25519LocalAgent, factories::MemoryOp};
 use kitsune2_gossip::{K2GossipConfig, K2GossipModConfig};
@@ -34,7 +34,7 @@ use kitsune2_transport_reticulum::{
 };
 use rand_core::OsRng;
 use rns_transport::identity::PrivateIdentity;
-use rns_transport::iface::{RxMessage, TxMessage};
+use rns_transport::iface::{IfaceSource, RxMessage, TxMessage};
 use rns_transport::transport::{
     Transport as RnsTransport, TransportConfig as RnsTransportConfig,
 };
@@ -105,6 +105,7 @@ async fn wire_loopback(
                 .send(RxMessage {
                     address: b_iface_addr,
                     packet,
+                    source: IfaceSource::None,
                 })
                 .await;
         }
@@ -116,6 +117,7 @@ async fn wire_loopback(
                 .send(RxMessage {
                     address: a_iface_addr,
                     packet,
+                    source: IfaceSource::None,
                 })
                 .await;
         }
@@ -147,6 +149,7 @@ async fn make_kitsune_node(node: Arc<ReticulumNode>) -> DynKitsune {
                 // Tight so peers discover each other quickly in-test.
                 announce_interval_s: 1,
                 link_idle_timeout_s: 60,
+                chunk_reassembly_timeout_s: 30,
                 beechat: Default::default(),
             },
         })
@@ -193,7 +196,7 @@ async fn start_space(kitsune: &DynKitsune) -> DynSpace {
     space
 }
 
-fn create_op_list(num_ops: u16) -> (Vec<Bytes>, Vec<OpId>) {
+fn create_op_list(num_ops: u16) -> (Vec<IncomingOp>, Vec<OpId>) {
     let mut ops = Vec::new();
     let mut op_ids = Vec::new();
     for _ in 0..num_ops {

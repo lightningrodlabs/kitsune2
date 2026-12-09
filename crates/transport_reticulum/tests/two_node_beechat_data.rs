@@ -89,6 +89,12 @@ impl TxSpaceHandler for RecSpaceHandler {
     fn is_any_agent_at_url_blocked(&self, _peer_url: &Url) -> K2Result<bool> {
         Ok(false)
     }
+    // These tests exercise the transport, not access decisions, so every
+    // peer counts as granted (the kitsune2 access gate would otherwise
+    // drop non-preflight frames from ungranted peers).
+    fn is_access_granted(&self, _peer_url: &Url) -> K2Result<bool> {
+        Ok(true)
+    }
     fn has_local_agents(&self) -> BoxFut<'_, K2Result<bool>> {
         Box::pin(async { Ok(true) })
     }

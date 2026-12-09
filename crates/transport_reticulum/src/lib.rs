@@ -238,6 +238,7 @@ impl BootstrapFactory for ReticulumBootstrapFactory {
         builder: Arc<Builder>,
         peer_store: DynPeerStore,
         space_id: SpaceId,
+        _tx: DynTransport,
     ) -> BoxFut<'static, K2Result<DynBootstrap>> {
         let node = self.node.clone();
         Box::pin(async move {
@@ -296,7 +297,7 @@ impl ReticulumTransport {
         let url_holder = Arc::new(RwLock::new(Some(local_url.clone())));
 
         // Emit our listening address immediately -- it is deterministic.
-        handler.new_listening_address(local_url).await;
+        handler.new_listening_address(local_url, None).await;
 
         // Build the shared RouterState that both routers and TxImp::send
         // consult.
@@ -549,6 +550,14 @@ impl TxImp for ReticulumTransport {
                 &router_state,
             )
             .await
+        })
+    }
+
+    fn dial(&self, _peer: Url) -> BoxFut<'_, K2Result<()>> {
+        Box::pin(async {
+            Err(K2Error::other(
+                "TxImp::dial not yet implemented for Reticulum",
+            ))
         })
     }
 

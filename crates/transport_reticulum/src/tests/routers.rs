@@ -753,7 +753,8 @@ async fn send_over_link_routes_oversize_preflight_to_resource_on_lxmf_shape() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn send_over_link_errors_on_oversize_preflight_without_resource_support() {
+async fn send_over_link_errors_on_oversize_preflight_without_resource_support()
+{
     // Mirror of the above for Beechat-shape (no Resource support):
     // the chunker only handles TAG_DATA, so an oversized preflight
     // must surface a clear error rather than silently dropping or
