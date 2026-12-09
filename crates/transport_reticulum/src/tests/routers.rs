@@ -946,3 +946,192 @@ async fn remove_link_clears_chunk_state() {
             .contains_key(&link.id())
     );
 }
+
+// ---------------------------------------------------------------------------
+// Full-transport tests: `ReticulumTransport` wrapped in kitsune2's
+// `DefaultTransport`, over the fake endpoint.
+// ---------------------------------------------------------------------------
+
+/// Space handler that records notifies and grants every peer access,
+/// so a notify that reached kitsune2 would be delivered, not gated.
+#[derive(Debug, Default)]
+struct RecordingSpaceHandler {
+    notifies: Mutex<Vec<(Url, Bytes)>>,
+}
+
+impl kitsune2_api::TxBaseHandler for RecordingSpaceHandler {}
+
+impl kitsune2_api::TxSpaceHandler for RecordingSpaceHandler {
+    fn recv_space_notify(
+        &self,
+        peer: Url,
+        _space_id: SpaceId,
+        data: Bytes,
+    ) -> K2Result<()> {
+        self.notifies.lock().expect("poison").push((peer, data));
+        Ok(())
+    }
+
+    fn is_any_agent_at_url_blocked(&self, _peer_url: &Url) -> K2Result<bool> {
+        Ok(false)
+    }
+
+    fn is_access_granted(&self, _peer_url: &Url) -> K2Result<bool> {
+        Ok(true)
+    }
+}
+
+fn fast_config() -> crate::ReticulumTransportConfig {
+    crate::ReticulumTransportConfig {
+        connect_timeout_s: 5,
+        ..Default::default()
+    }
+}
+
+/// Poll `f` every 10 ms until it returns true, panicking after 5 s.
+async fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !f() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn register_space_hook_fires_once_with_config_override() {
+    let endpoint = FakeEndpoint::new();
+    let node = crate::node::ReticulumNode::new(
+        endpoint.clone(),
+        AddressHash::new([0xaa; 16]),
+    );
+    let (rec, _) = mk_handler();
+    let tx = crate::create_reticulum_transport(fast_config(), rec, node)
+        .await
+        .unwrap();
+
+    // A space with a config override goes through `configure_for_space`
+    // before its handler is registered (see `CoreSpaceFactory`).
+    let alpha = space("alpha");
+    tx.configure_for_space(alpha.clone(), &kitsune2_api::Config::default())
+        .await
+        .unwrap();
+    tx.register_space_handler(
+        alpha.clone(),
+        Arc::new(RecordingSpaceHandler::default()),
+    );
+
+    wait_until("the space destination", || {
+        !endpoint
+            .destinations_added
+            .lock()
+            .expect("poison")
+            .is_empty()
+    })
+    .await;
+    // Give a second, unwanted registration time to show up.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let alpha_hex: String = alpha.iter().map(|b| format!("{b:02x}")).collect();
+    let alpha_name = crate::types::DestinationName::new("kitsune2", &alpha_hex);
+    let added = endpoint.destinations_added.lock().expect("poison");
+    let for_alpha = added
+        .iter()
+        .filter(|(name, _)| {
+            name.as_name_hash_slice() == alpha_name.as_name_hash_slice()
+        })
+        .count();
+    assert_eq!(for_alpha, 1, "expected one destination for the space");
+    assert_eq!(added.len(), 1, "expected no other destinations");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_completes_preflight_without_data() {
+    let ep_a = FakeEndpoint::new();
+    let ep_b = FakeEndpoint::new();
+    let a_hash = AddressHash::new([0xa1; 16]);
+    let b_identity = crate::test_utils::fake_identity();
+    let b_hash = b_identity.address_hash;
+
+    let node_a = crate::node::ReticulumNode::new(ep_a.clone(), a_hash);
+    let node_b = crate::node::ReticulumNode::new(ep_b.clone(), b_hash);
+    let (rec_a, _) = mk_handler();
+    let (rec_b, _) = mk_handler();
+    let tx_a = crate::create_reticulum_transport(
+        fast_config(),
+        rec_a.clone(),
+        node_a.clone(),
+    )
+    .await
+    .unwrap();
+    let tx_b = crate::create_reticulum_transport(
+        fast_config(),
+        rec_b.clone(),
+        node_b.clone(),
+    )
+    .await
+    .unwrap();
+    FakeEndpoint::pair(&ep_a, a_hash, &ep_b, b_hash);
+
+    let alpha = space("alpha");
+    let space_a = Arc::new(RecordingSpaceHandler::default());
+    let space_b = Arc::new(RecordingSpaceHandler::default());
+    tx_a.register_space_handler(alpha.clone(), space_a.clone());
+    tx_b.register_space_handler(alpha.clone(), space_b.clone());
+    wait_until("both space destinations", || {
+        ep_a.destinations_added.lock().expect("poison").len() == 1
+            && ep_b.destinations_added.lock().expect("poison").len() == 1
+    })
+    .await;
+    // `register_dest` runs right after `add_destination` returns.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // A learns B's identity the way it would on a real network.
+    ep_a.inject_announce(crate::test_utils::fake_announce(
+        crate::types::DestinationName::new("kitsune2", "alpha"),
+        b_identity,
+    ));
+    wait_until("B's identity in A's cache", || {
+        node_a.get_peer_identity(&b_hash).is_some()
+    })
+    .await;
+
+    let b_url = identity_hash_to_url(&b_hash).unwrap();
+    let outcome = tx_a.dial(alpha.clone(), b_url.clone()).await.unwrap();
+    assert_eq!(outcome, kitsune2_api::DialOutcome::Connected);
+
+    // `dial` returns once A has B's preflight; B handles A's preflight
+    // on its own data router, which may still be running.
+    wait_until("B to see A's preflight", || {
+        !rec_b.recvd.lock().expect("poison").is_empty()
+    })
+    .await;
+    // Room for a duplicate preflight or a stray data frame to land.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let b_preflights = rec_b.recvd.lock().expect("poison").clone();
+    assert_eq!(b_preflights.len(), 1, "B should see one preflight");
+    assert_eq!(b_preflights[0].0, identity_hash_to_url(&a_hash).unwrap());
+    assert!(space_b.notifies.lock().expect("poison").is_empty());
+
+    // A sent its preflight and nothing else.
+    let check_a_sent_only_preflight = || {
+        let links = ep_a.links_issued.lock().expect("poison");
+        assert_eq!(links.len(), 1, "dial should open exactly one link");
+        let sent = links[0].sent.lock().expect("poison");
+        assert_eq!(sent.len(), 1, "dial should send only the preflight");
+        assert!(matches!(
+            crate::frame::decode_frame(&sent[0]).unwrap(),
+            ReticulumFrame::Preflight { .. }
+        ));
+    };
+    check_a_sent_only_preflight();
+
+    // A second dial reuses the link and its completed preflight.
+    let outcome = tx_a.dial(alpha.clone(), b_url).await.unwrap();
+    assert_eq!(outcome, kitsune2_api::DialOutcome::Connected);
+    check_a_sent_only_preflight();
+    assert_eq!(rec_b.recvd.lock().expect("poison").len(), 1);
+}

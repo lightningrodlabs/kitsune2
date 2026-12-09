@@ -12,6 +12,9 @@
 //! - Inspect what was sent: [`FakeLink::sent`], [`FakeDestination::announces_sent`].
 //! - Observe every `add_destination` call:
 //!   [`FakeEndpoint::destinations_added`].
+//! - Wire two endpoints together with [`FakeEndpoint::pair`], so a
+//!   `link_to` on one surfaces as an inbound link on the other and
+//!   whatever either side sends arrives as data on the other.
 
 use crate::destination::{
     AnnounceInfo, Destination, DynDestination, DynLink, Endpoint, Link, LinkId,
@@ -20,11 +23,23 @@ use crate::destination::{
 use crate::types::{AddressHash, DestinationName, Identity};
 use bytes::Bytes;
 use kitsune2_api::{BoxFut, K2Result};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{broadcast, mpsc};
 
 type AddedDests = Arc<Mutex<Vec<(DestinationName, Arc<FakeDestination>)>>>;
 type ResourceSends = Arc<Mutex<Vec<(LinkId, Vec<u8>)>>>;
+
+/// The other side of a [`FakeEndpoint::pair`].
+struct Pairing {
+    /// This endpoint, so links it issues can route replies back here.
+    local: Weak<FakeEndpoint>,
+    /// The identity hash of the node owning this endpoint.
+    local_identity: AddressHash,
+    /// The paired endpoint.
+    remote: Weak<FakeEndpoint>,
+    /// The identity hash of the node owning the paired endpoint.
+    remote_identity: AddressHash,
+}
 
 /// Fake endpoint -- push inputs, read outputs.
 pub(crate) struct FakeEndpoint {
@@ -42,6 +57,10 @@ pub(crate) struct FakeEndpoint {
     /// Off by default (matches Beechat-shape backends); flipped on by
     /// [`FakeEndpoint::with_resource_transfer`] to model LXMF-shape.
     supports_resource_transfer: std::sync::atomic::AtomicBool,
+    /// Set by [`FakeEndpoint::pair`].
+    pairing: Mutex<Option<Pairing>>,
+    /// Id source for links issued to a paired endpoint.
+    next_link_id: std::sync::atomic::AtomicU8,
 }
 
 impl std::fmt::Debug for FakeEndpoint {
@@ -65,7 +84,37 @@ impl FakeEndpoint {
             supports_resource_transfer: std::sync::atomic::AtomicBool::new(
                 false,
             ),
+            pairing: Mutex::new(None),
+            next_link_id: std::sync::atomic::AtomicU8::new(0x60),
         })
+    }
+
+    /// Wire two endpoints together, as if their nodes shared a medium.
+    ///
+    /// After this, `link_to` on either endpoint for the other node's
+    /// identity opens a link pair: the caller gets its end, and the
+    /// other end is injected into the paired endpoint's `recv_links()`.
+    /// Bytes sent on either end arrive on the other endpoint's
+    /// `recv_resource_data()`. Both endpoints must already have had
+    /// `recv_links()` and `recv_resource_data()` called.
+    pub(crate) fn pair(
+        a: &Arc<Self>,
+        a_identity: AddressHash,
+        b: &Arc<Self>,
+        b_identity: AddressHash,
+    ) {
+        *a.pairing.lock().expect("poison") = Some(Pairing {
+            local: Arc::downgrade(a),
+            local_identity: a_identity,
+            remote: Arc::downgrade(b),
+            remote_identity: b_identity,
+        });
+        *b.pairing.lock().expect("poison") = Some(Pairing {
+            local: Arc::downgrade(b),
+            local_identity: b_identity,
+            remote: Arc::downgrade(a),
+            remote_identity: a_identity,
+        });
     }
 
     /// Enable the `supports_resource_transfer` capability, so oversized
@@ -135,9 +184,43 @@ impl Endpoint for FakeEndpoint {
     fn link_to(
         &self,
         identity: Identity,
-        _app_name: String,
-        _aspect: String,
+        app_name: String,
+        aspect: String,
     ) -> BoxFut<'_, K2Result<DynLink>> {
+        let paired =
+            self.pairing.lock().expect("poison").as_ref().and_then(|p| {
+                if p.remote_identity != identity.address_hash {
+                    return None;
+                }
+                Some((p.local.clone(), p.local_identity, p.remote.upgrade()?))
+            });
+        if let Some((local, local_identity, remote)) = paired {
+            let id = self
+                .next_link_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The remote end is addressed to the destination the remote
+            // node registered under the same name.
+            let remote_dest =
+                FakeDestination::new(DestinationName::new(&app_name, &aspect))
+                    .address_hash();
+            let link_id = AddressHash::new([id; 16]);
+            let ours = FakeLink::from_hashes(
+                link_id,
+                identity.address_hash,
+                AddressHash::new([0x77; 16]),
+            );
+            *ours.remote.lock().expect("poison") =
+                Some((Arc::downgrade(&remote), link_id));
+            let theirs =
+                FakeLink::from_hashes(link_id, local_identity, remote_dest);
+            *theirs.remote.lock().expect("poison") = Some((local, link_id));
+            self.links_issued.lock().unwrap().push(ours.clone());
+            return Box::pin(async move {
+                remote.inject_link(theirs as DynLink).await;
+                Ok(ours as DynLink)
+            });
+        }
+
         // Synthesise a fake link deterministically from the requested
         // peer identity. Tests can inspect `links_issued` to assert
         // which peers we opened links to.
@@ -272,6 +355,9 @@ pub(crate) struct FakeLink {
     pub(crate) sent: Arc<Mutex<Vec<Vec<u8>>>>,
     /// True if `teardown()` was called.
     pub(crate) torn_down: Arc<Mutex<bool>>,
+    /// For a link issued between paired endpoints: the endpoint holding
+    /// the other end, and the link id to deliver sent bytes under.
+    remote: Mutex<Option<(Weak<FakeEndpoint>, LinkId)>>,
 }
 
 impl std::fmt::Debug for FakeLink {
@@ -286,13 +372,26 @@ impl std::fmt::Debug for FakeLink {
 impl FakeLink {
     /// Create a fake link with given id / peer / local destination seed bytes.
     pub(crate) fn new(id: u8, peer: u8, local_dest: u8) -> Arc<Self> {
+        Self::from_hashes(
+            AddressHash::new([id; 16]),
+            AddressHash::new([peer; 16]),
+            AddressHash::new([local_dest; 16]),
+        )
+    }
+
+    fn from_hashes(
+        id: LinkId,
+        peer_hash: AddressHash,
+        local_dest_hash: AddressHash,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            id: AddressHash::new([id; 16]),
-            peer_hash: AddressHash::new([peer; 16]),
-            local_dest_hash: AddressHash::new([local_dest; 16]),
+            id,
+            peer_hash,
+            local_dest_hash,
             status: Mutex::new(LinkStatus::Active),
             sent: Arc::new(Mutex::new(Vec::new())),
             torn_down: Arc::new(Mutex::new(false)),
+            remote: Mutex::new(None),
         })
     }
 
@@ -322,8 +421,17 @@ impl Link for FakeLink {
 
     fn send_small<'a>(&'a self, data: &'a [u8]) -> BoxFut<'a, K2Result<()>> {
         let bytes = data.to_vec();
+        let remote = self
+            .remote
+            .lock()
+            .expect("poison")
+            .as_ref()
+            .and_then(|(ep, id)| Some((ep.upgrade()?, *id)));
         Box::pin(async move {
-            self.sent.lock().unwrap().push(bytes);
+            self.sent.lock().unwrap().push(bytes.clone());
+            if let Some((ep, id)) = remote {
+                ep.inject_data(id, Bytes::from(bytes)).await;
+            }
             Ok(())
         })
     }

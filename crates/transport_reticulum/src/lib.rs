@@ -372,6 +372,175 @@ impl ReticulumTransport {
         });
         Ok(out)
     }
+    /// Get the link to `remote_url` for `space_id`, opening it if there
+    /// is none yet, and wait until the preflight exchange with the peer
+    /// is complete. Shared by [`TxImp::send`] and [`TxImp::dial`].
+    async fn ensure_ready_link(
+        &self,
+        remote_url: &Url,
+        space_id: &SpaceId,
+    ) -> K2Result<destination::DynLink> {
+        let node = &self.node;
+        let handler = &self.handler;
+        let router_state = &self.router_state;
+        let config = &self.config;
+
+        // Resolve the remote identity from our announce cache.
+        let identity_hash = url_to_identity_hash(remote_url)?;
+        let peer_identity = match node.get_peer_identity(&identity_hash) {
+            Some(id) => id,
+            None => {
+                // Peer not yet discovered via announce. Mark unresponsive
+                // so kitsune2 doesn't keep retrying on the same URL.
+                let _ = handler
+                    .set_unresponsive(remote_url.clone(), Timestamp::now())
+                    .await;
+                return Err(K2Error::other(format!(
+                    "No known identity for peer {remote_url}"
+                )));
+            }
+        };
+
+        // Get (or create) an outbound link for this (peer, space).
+        let (peer_state, created_new) = {
+            let mut states =
+                router_state.peer_states.write().expect("poisoned");
+            let exists = states.contains_key(remote_url);
+            let entry = states
+                .entry(remote_url.clone())
+                .or_insert_with(PeerState::new)
+                .clone();
+            (entry, !exists)
+        };
+        if created_new {
+            info!(%remote_url, "[pf] PeerState created (outbound)");
+        }
+
+        let link = match peer_state.get_link(space_id) {
+            Some(l) => l,
+            None => {
+                // Open a new link to this peer's per-space destination.
+                let space_hash = hex_encode_space(space_id);
+                let link = node
+                    .endpoint()
+                    .link_to(peer_identity, "kitsune2".to_string(), space_hash)
+                    .await?;
+
+                let first_link =
+                    peer_state.insert_link(space_id.clone(), link.clone());
+                let link_count = peer_state.link_count();
+                info!(
+                    %remote_url,
+                    ?space_id,
+                    link_id = ?link.id(),
+                    first_link,
+                    link_count,
+                    "[pf] outbound link registered"
+                );
+                router_state
+                    .link_registry
+                    .write()
+                    .expect("poisoned")
+                    .insert(link.id(), (remote_url.clone(), space_id.clone()));
+
+                // rns returns the link object immediately, but the
+                // link is still in `Pending` / `Handshake` state
+                // until the proof round-trip completes. Sending
+                // resource packets before then races the rns
+                // resource manager: the local send may report
+                // success but the remote drops fragments because
+                // its link mirror isn't yet Active. Block on a
+                // status poll up to `connect_timeout_s` here so
+                // both preflight and data go out on a live link.
+                routers::wait_for_link_active(
+                    &link,
+                    std::time::Duration::from_secs(
+                        config.connect_timeout_s as u64,
+                    ),
+                )
+                .await?;
+
+                if first_link {
+                    routers::start_preflight(
+                        remote_url,
+                        node.local_identity_hash(),
+                        &link,
+                        &peer_state,
+                        handler,
+                        node.endpoint(),
+                        router_state,
+                    )
+                    .await?;
+                }
+                link
+            }
+        };
+
+        // Wait for the preflight handshake to finish before returning
+        // the link for data. The remote's data router gates Data frames
+        // on its own peer state being Ready, which happens when
+        // it receives our preflight. But if our data frame races
+        // ahead of our preflight on the wire (rns sends them as
+        // independent Resource transfers, no ordering guarantee),
+        // the remote drops the data. Waiting for our own state to
+        // flip to Ready -- which happens when we receive the
+        // remote's preflight back -- is a reasonable proxy that
+        // says "the link is bidirectionally ready."
+        routers::wait_for_preflight_ready(
+            &peer_state,
+            std::time::Duration::from_secs(config.connect_timeout_s as u64),
+        )
+        .await?;
+
+        Ok(link)
+    }
+
+    /// Pick the space to open a link in when dialling `peer`.
+    ///
+    /// Reticulum links run to a per-space destination, but
+    /// [`TxImp::dial`] is not told the space. Prefer a joined space
+    /// whose peer store has an agent at `peer`, since the peer is known
+    /// to listen on that space's destination. Without that evidence,
+    /// fall back to the only joined space, if there is just one.
+    async fn dial_space(&self, peer: &Url) -> K2Result<SpaceId> {
+        let mut spaces: Vec<SpaceId> = self
+            .router_state
+            .dest_hash_to_space
+            .read()
+            .expect("poison")
+            .values()
+            .cloned()
+            .collect();
+        spaces.sort();
+        spaces.dedup();
+
+        for space_id in &spaces {
+            let Some(binding) = self.node.get_space_binding(space_id) else {
+                continue;
+            };
+            match binding.peer_store.get_by_url(peer.clone()).await {
+                Ok(agents) if !agents.is_empty() => {
+                    return Ok(space_id.clone());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    debug!(?e, %peer, ?space_id, "dial: peer store lookup failed");
+                }
+            }
+        }
+
+        match spaces.as_slice() {
+            [only] => Ok(only.clone()),
+            [] => Err(K2Error::other(
+                "cannot dial: no space is registered with the Reticulum transport",
+            )),
+            _ => Err(K2Error::other(format!(
+                "cannot dial {peer}: no joined space knows the peer, and there \
+                 are {} to choose from",
+                spaces.len()
+            ))),
+        }
+    }
 }
 
 impl TxImp for ReticulumTransport {
@@ -403,8 +572,8 @@ impl TxImp for ReticulumTransport {
     }
 
     fn send(&self, remote_url: Url, data: Bytes) -> BoxFut<'_, K2Result<()>> {
+        let transport = self;
         let node = self.node.clone();
-        let handler = self.handler.clone();
         let router_state = self.router_state.clone();
         let config = self.config.clone();
 
@@ -426,119 +595,8 @@ impl TxImp for ReticulumTransport {
                 }
             };
 
-            // Resolve the remote identity from our announce cache.
-            let identity_hash = url_to_identity_hash(&remote_url)?;
-            let peer_identity = match node.get_peer_identity(&identity_hash) {
-                Some(id) => id,
-                None => {
-                    // Peer not yet discovered via announce. Mark unresponsive
-                    // so kitsune2 doesn't keep retrying on the same URL.
-                    let _ = handler
-                        .set_unresponsive(remote_url.clone(), Timestamp::now())
-                        .await;
-                    return Err(K2Error::other(format!(
-                        "No known identity for peer {remote_url}"
-                    )));
-                }
-            };
-
-            // Get (or create) an outbound link for this (peer, space).
-            let (peer_state, created_new) = {
-                let mut states =
-                    router_state.peer_states.write().expect("poisoned");
-                let exists = states.contains_key(&remote_url);
-                let entry = states
-                    .entry(remote_url.clone())
-                    .or_insert_with(PeerState::new)
-                    .clone();
-                (entry, !exists)
-            };
-            if created_new {
-                info!(%remote_url, "[pf] PeerState created (outbound)");
-            }
-
-            let link = match peer_state.get_link(&space_id) {
-                Some(l) => l,
-                None => {
-                    // Open a new link to this peer's per-space destination.
-                    let space_hash = hex_encode_space(&space_id);
-                    let link = node
-                        .endpoint()
-                        .link_to(
-                            peer_identity,
-                            "kitsune2".to_string(),
-                            space_hash,
-                        )
-                        .await?;
-
-                    let first_link =
-                        peer_state.insert_link(space_id.clone(), link.clone());
-                    let link_count = peer_state.link_count();
-                    info!(
-                        %remote_url,
-                        ?space_id,
-                        link_id = ?link.id(),
-                        first_link,
-                        link_count,
-                        "[pf] outbound link registered"
-                    );
-                    router_state
-                        .link_registry
-                        .write()
-                        .expect("poisoned")
-                        .insert(
-                            link.id(),
-                            (remote_url.clone(), space_id.clone()),
-                        );
-
-                    // rns returns the link object immediately, but the
-                    // link is still in `Pending` / `Handshake` state
-                    // until the proof round-trip completes. Sending
-                    // resource packets before then races the rns
-                    // resource manager: the local send may report
-                    // success but the remote drops fragments because
-                    // its link mirror isn't yet Active. Block on a
-                    // status poll up to `connect_timeout_s` here so
-                    // both preflight and data go out on a live link.
-                    routers::wait_for_link_active(
-                        &link,
-                        std::time::Duration::from_secs(
-                            config.connect_timeout_s as u64,
-                        ),
-                    )
-                    .await?;
-
-                    if first_link {
-                        routers::start_preflight(
-                            &remote_url,
-                            node.local_identity_hash(),
-                            &link,
-                            &peer_state,
-                            &handler,
-                            node.endpoint(),
-                            &router_state,
-                        )
-                        .await?;
-                    }
-                    link
-                }
-            };
-
-            // Wait for the preflight handshake to finish before
-            // sending data. The remote's data router gates Data frames
-            // on its own peer state being Ready, which happens when
-            // it receives our preflight. But if our data frame races
-            // ahead of our preflight on the wire (rns sends them as
-            // independent Resource transfers, no ordering guarantee),
-            // the remote drops the data. Waiting for our own state to
-            // flip to Ready -- which happens when we receive the
-            // remote's preflight back -- is a reasonable proxy that
-            // says "the link is bidirectionally ready."
-            routers::wait_for_preflight_ready(
-                &peer_state,
-                std::time::Duration::from_secs(config.connect_timeout_s as u64),
-            )
-            .await?;
+            let link =
+                transport.ensure_ready_link(&remote_url, &space_id).await?;
 
             // Encode as a Data frame and send.
             let frame = frame::ReticulumFrame::Data(data);
@@ -553,11 +611,32 @@ impl TxImp for ReticulumTransport {
         })
     }
 
-    fn dial(&self, _peer: Url) -> BoxFut<'_, K2Result<()>> {
-        Box::pin(async {
-            Err(K2Error::other(
-                "TxImp::dial not yet implemented for Reticulum",
-            ))
+    fn dial(&self, peer: Url) -> BoxFut<'_, K2Result<()>> {
+        Box::pin(async move {
+            // Preflight runs once per peer, on its first link. If any
+            // link to the peer exists, the exchange has run or is in
+            // flight on it, so wait for it rather than open another.
+            let existing = self
+                .router_state
+                .peer_states
+                .read()
+                .expect("poison")
+                .get(&peer)
+                .cloned();
+            if let Some(peer_state) = existing
+                && peer_state.link_count() > 0
+            {
+                return routers::wait_for_preflight_ready(
+                    &peer_state,
+                    std::time::Duration::from_secs(
+                        self.config.connect_timeout_s as u64,
+                    ),
+                )
+                .await;
+            }
+
+            let space_id = self.dial_space(&peer).await?;
+            self.ensure_ready_link(&peer, &space_id).await.map(|_| ())
         })
     }
 
