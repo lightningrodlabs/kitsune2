@@ -11,7 +11,8 @@
 //!   it holds no ops and cannot gossip. Ops created on A can only reach
 //!   C over a Reticulum link that B forwards.
 //! - `three_node_multicast_gossip_beechat`: three nodes with only a
-//!   `Udp` interface on one multicast group.
+//!   `Udp` interface on one multicast group. Ignored by default: it
+//!   cannot be kept on loopback (see the test's doc comment).
 
 #![cfg(any(
     feature = "transport-reticulum",
@@ -225,8 +226,22 @@ async fn three_node_line_gossip_beechat() {
     three_node_line_gossip().await;
 }
 
+/// Three nodes on one UDP multicast group.
+///
+/// This test cannot be kept on loopback. `ReticulumInterfaceConfig::Udp`
+/// has no field for the network interface, and the Beechat UDP
+/// interface joins the group on the default interface and sends on the
+/// default multicast route. It uses loopback only when that join fails
+/// (a host with no multicast route). So on a host with a network card,
+/// the test sends its multicast packets onto the LAN, and on a host
+/// with several network cards the result depends on the route. Pinning
+/// the group to loopback needs a change in the Beechat fork.
+///
+/// An IPv6 interface-local group (`ff01::/16`) does not help: the
+/// join fails with `ENODEV` on a host with only loopback.
 #[cfg(feature = "transport-reticulum-beechat")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a multicast route; run with --ignored"]
 async fn three_node_multicast_gossip_beechat() {
     enable_tracing();
 
