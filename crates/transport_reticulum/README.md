@@ -45,6 +45,14 @@ The top-level `kitsune2` crate re-exposes these as
 (Beechat) so downstream consumers can follow the same naming
 convention as `transport-tx5-backend-go-pion` and friends.
 
+## Compatibility: peers must identify
+
+Both ends of a link must run this version or later, with either
+backend. A node accepts an inbound link only after the initiator
+proves its identity with an RNS identify packet. Older LXMF or Beechat
+builds of this transport never send that packet, so they cannot
+connect to a node that runs this version.
+
 ## URL scheme
 
 ```text
