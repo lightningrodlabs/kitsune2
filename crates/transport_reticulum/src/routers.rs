@@ -28,7 +28,7 @@ use crate::chunking::{
 };
 use crate::destination::{DynEndpoint, DynLink, LinkId, LinkStatus};
 use crate::frame::{ReticulumFrame, decode_frame, encode_frame};
-use crate::peer_state::PeerState;
+use crate::peer_state::{LinkRemoval, PeerState};
 use crate::types::AddressHash;
 use crate::url::identity_hash_to_url;
 use bytes::Bytes;
@@ -204,8 +204,18 @@ async fn route_new_link(
     if created_new {
         info!(%peer_url, "[pf] PeerState created (inbound)");
     }
-    let first_link = peer_state.insert_link(space_id.clone(), link.clone());
+    let insert = peer_state.insert_link(space_id.clone(), link.clone());
+    let first_link = insert.first_link;
     let link_count = peer_state.link_count();
+    if let Some(replaced) = insert.replaced {
+        debug!(
+            %peer_url,
+            ?space_id,
+            ?replaced,
+            link_id = ?link.id(),
+            "inbound link replaces the peer's link for this space"
+        );
+    }
 
     // Index the link so the data router can find (peer, space) fast.
     state.link_registry.write().expect("poison").insert(
@@ -805,11 +815,21 @@ pub(crate) async fn remove_link(
     let (last_link, drop_peer, remaining_count) = {
         let states = state.peer_states.read().expect("poisoned");
         match states.get(&peer_url) {
-            Some(ps) => {
-                let last = ps.remove_link(&space_id);
-                let count = ps.link_count();
-                (last, count == 0, count)
-            }
+            Some(ps) => match ps.remove_link(&space_id, link_id) {
+                LinkRemoval::Removed { last_link } => {
+                    let count = ps.link_count();
+                    (last_link, count == 0, count)
+                }
+                LinkRemoval::NotInSlot => {
+                    debug!(
+                        %peer_url,
+                        ?space_id,
+                        ?link_id,
+                        "[pf] closed link was already replaced -- PeerState unchanged"
+                    );
+                    return;
+                }
+            },
             None => return,
         }
     };

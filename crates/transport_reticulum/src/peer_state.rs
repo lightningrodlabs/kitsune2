@@ -3,7 +3,7 @@
 //! This module isolates the complexity of mapping kitsune2's per-peer
 //! `TxImp` model onto Reticulum's per-(peer, space) Link model.
 
-use crate::destination::DynLink;
+use crate::destination::{DynLink, LinkId};
 use bytes::Bytes;
 use kitsune2_api::SpaceId;
 use std::collections::{HashMap, VecDeque};
@@ -13,6 +13,27 @@ use std::sync::{Arc, Mutex};
 /// preflight handshake. Exceeding this is almost certainly a stuck peer
 /// (or a buggy remote) — drop excess and log rather than leaking memory.
 pub(crate) const MAX_PENDING_DATA_FRAMES: usize = 64;
+
+/// Result of [`PeerState::insert_link`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LinkInsert {
+    /// This is the peer's first link (`peer_connect` and preflight run).
+    pub first_link: bool,
+    /// Id of the link this one replaced in the space's slot.
+    pub replaced: Option<LinkId>,
+}
+
+/// Result of [`PeerState::remove_link`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkRemoval {
+    /// The link was in its space's slot and is now removed.
+    Removed {
+        /// The peer has no links left (`peer_disconnect` is due).
+        last_link: bool,
+    },
+    /// The slot is empty or holds another link. Nothing changed.
+    NotInSlot,
+}
 
 /// State for a single per-space link to a peer.
 #[derive(Debug)]
@@ -96,21 +117,39 @@ impl PeerState {
         std::mem::take(&mut *self.pending_data.lock().expect("poisoned"))
     }
 
-    /// Insert a link for a given space. Returns true if this is the first
-    /// link for this peer (i.e., `peer_connect` should be triggered).
-    pub fn insert_link(&self, space_id: SpaceId, link: DynLink) -> bool {
-        let mut links = self.links.lock().expect("poisoned");
-        let was_empty = links.is_empty();
-        links.insert(space_id.clone(), LinkContext { link, space_id });
-        was_empty
+    /// Insert a link for a given space. A link already in that space's
+    /// slot is replaced; it stays open, but [`Self::remove_link`] for
+    /// its id no longer touches the slot.
+    pub fn insert_link(&self, space_id: SpaceId, link: DynLink) -> LinkInsert {
+        let mut links = self.links.lock().expect("poison");
+        let first_link = links.is_empty();
+        let replaced = links
+            .insert(space_id.clone(), LinkContext { link, space_id })
+            .map(|old| old.link.id());
+        LinkInsert {
+            first_link,
+            replaced,
+        }
     }
 
-    /// Remove the link for a given space. Returns true if this was the
-    /// last link for this peer (i.e., `peer_disconnect` should be triggered).
-    pub fn remove_link(&self, space_id: &SpaceId) -> bool {
-        let mut links = self.links.lock().expect("poisoned");
-        links.remove(space_id);
-        links.is_empty()
+    /// Remove the link `link_id` from the slot of `space_id`. Nothing is
+    /// removed if the slot holds a different link (one that replaced
+    /// `link_id`).
+    pub fn remove_link(
+        &self,
+        space_id: &SpaceId,
+        link_id: &LinkId,
+    ) -> LinkRemoval {
+        let mut links = self.links.lock().expect("poison");
+        match links.get(space_id) {
+            Some(ctx) if &ctx.link.id() == link_id => {
+                links.remove(space_id);
+                LinkRemoval::Removed {
+                    last_link: links.is_empty(),
+                }
+            }
+            _ => LinkRemoval::NotInSlot,
+        }
     }
 
     /// Get the link for a specific space, if any.
@@ -205,7 +244,8 @@ mod tests {
     #[test]
     fn first_link_triggers_connect() {
         let state = PeerState::new();
-        let is_first = state.insert_link(space("s1"), FakeLink::new(1));
+        let is_first =
+            state.insert_link(space("s1"), FakeLink::new(1)).first_link;
         assert!(is_first, "first link should trigger peer_connect");
     }
 
@@ -213,7 +253,8 @@ mod tests {
     fn second_link_does_not_trigger_connect() {
         let state = PeerState::new();
         state.insert_link(space("s1"), FakeLink::new(1));
-        let is_first = state.insert_link(space("s2"), FakeLink::new(2));
+        let is_first =
+            state.insert_link(space("s2"), FakeLink::new(2)).first_link;
         assert!(!is_first, "second link should not re-trigger peer_connect");
     }
 
@@ -223,14 +264,34 @@ mod tests {
         state.insert_link(space("s1"), FakeLink::new(1));
         state.insert_link(space("s2"), FakeLink::new(2));
 
-        let is_last = state.remove_link(&space("s1"));
-        assert!(
-            !is_last,
+        let removal = state.remove_link(&space("s1"), &FakeLink::new(1).id);
+        assert_eq!(
+            removal,
+            LinkRemoval::Removed { last_link: false },
             "penultimate removal should not trigger disconnect"
         );
 
-        let is_last = state.remove_link(&space("s2"));
-        assert!(is_last, "last removal should trigger peer_disconnect");
+        let removal = state.remove_link(&space("s2"), &FakeLink::new(2).id);
+        assert_eq!(
+            removal,
+            LinkRemoval::Removed { last_link: true },
+            "last removal should trigger peer_disconnect"
+        );
+    }
+
+    #[test]
+    fn remove_link_ignores_a_replaced_link() {
+        let state = PeerState::new();
+        state.insert_link(space("s1"), FakeLink::new(1));
+        let insert = state.insert_link(space("s1"), FakeLink::new(2));
+        assert_eq!(insert.replaced, Some(FakeLink::new(1).id));
+
+        let removal = state.remove_link(&space("s1"), &FakeLink::new(1).id);
+        assert_eq!(removal, LinkRemoval::NotInSlot);
+        assert_eq!(
+            state.get_link(&space("s1")).unwrap().id(),
+            FakeLink::new(2).id
+        );
     }
 
     #[test]

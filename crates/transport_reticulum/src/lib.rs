@@ -422,9 +422,21 @@ impl ReticulumTransport {
                     .link_to(peer_identity, "kitsune2".to_string(), space_hash)
                     .await?;
 
-                let first_link =
+                // `get_link` was empty just now, but a concurrent
+                // inbound link may have filled the slot since.
+                let insert =
                     peer_state.insert_link(space_id.clone(), link.clone());
+                let first_link = insert.first_link;
                 let link_count = peer_state.link_count();
+                if let Some(replaced) = insert.replaced {
+                    debug!(
+                        %remote_url,
+                        ?space_id,
+                        ?replaced,
+                        link_id = ?link.id(),
+                        "outbound link replaces the peer's link for this space"
+                    );
+                }
                 info!(
                     %remote_url,
                     ?space_id,

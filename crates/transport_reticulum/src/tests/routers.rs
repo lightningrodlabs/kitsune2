@@ -1295,6 +1295,106 @@ async fn dial_completes_preflight_without_data() {
     assert_eq!(rec_b.recvd.lock().expect("poison").len(), 1);
 }
 
+/// B's outbound link L1 to A is replaced in A's PeerState by A's
+/// inbound link L2 in the same space. When L1 closes, L2 must stay the
+/// PeerState's link: no disconnect, and B's next send in the space
+/// goes over L2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_replaced_link_keeps_the_replacement() {
+    let ep_a = FakeEndpoint::new();
+    let ep_b = FakeEndpoint::new();
+    let a_identity = crate::test_utils::fake_identity();
+    let a_hash = a_identity.address_hash;
+    let b_hash = AddressHash::new([0xb1; 16]);
+
+    let node_a = crate::node::ReticulumNode::new(ep_a.clone(), a_hash);
+    let node_b = crate::node::ReticulumNode::new(ep_b.clone(), b_hash);
+    let (rec_a, _) = mk_handler();
+    let (rec_b, _) = mk_handler();
+    let tx_a = crate::create_reticulum_transport(fast_config(), rec_a, node_a)
+        .await
+        .unwrap();
+    let tx_b = crate::create_reticulum_transport(
+        fast_config(),
+        rec_b.clone(),
+        node_b.clone(),
+    )
+    .await
+    .unwrap();
+    FakeEndpoint::pair(&ep_a, a_hash, &ep_b, b_hash);
+
+    let alpha = space("alpha");
+    tx_a.register_space_handler(
+        alpha.clone(),
+        Arc::new(RecordingSpaceHandler::default()),
+    );
+    tx_b.register_space_handler(
+        alpha.clone(),
+        Arc::new(RecordingSpaceHandler::default()),
+    );
+    wait_until("both space destinations", || {
+        ep_a.destinations_added.lock().expect("poison").len() == 1
+            && ep_b.destinations_added.lock().expect("poison").len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // B learns A and dials it: outbound link L1.
+    ep_b.inject_announce(crate::test_utils::fake_announce(
+        crate::types::DestinationName::new("kitsune2", "alpha"),
+        a_identity,
+    ));
+    wait_until("A's identity in B's cache", || {
+        node_b.get_peer_identity(&a_hash).is_some()
+    })
+    .await;
+    let a_url = identity_hash_to_url(&a_hash).unwrap();
+    tx_b.dial(alpha.clone(), a_url.clone()).await.unwrap();
+    let l1 = ep_b.links_issued.lock().expect("poison")[0].clone();
+
+    // A opens inbound link L2 to B's alpha destination, proven as A.
+    let b_alpha_dest = {
+        use crate::destination::Destination;
+        crate::test_utils::harness::FakeDestination::new(
+            crate::types::DestinationName::new("kitsune2", &space_hex(&alpha)),
+        )
+        .address_hash()
+    };
+    let l2 = FakeLink::proven_from_hashes(
+        AddressHash::new([0x31; 16]),
+        a_hash,
+        b_alpha_dest,
+    );
+    ep_b.inject_link(l2.clone()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // L1 closes.
+    ep_b.inject_link_closed(l1.id()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(
+        rec_b.peer_disconnects.lock().expect("poison").is_empty(),
+        "closing L1 must not disconnect A"
+    );
+    let l1_sent = l1.sent.lock().expect("poison").len();
+
+    // B's next send in alpha goes over L2.
+    tx_b.send_space_notify(
+        a_url.clone(),
+        alpha.clone(),
+        Bytes::from_static(b"after-close"),
+    )
+    .await
+    .unwrap();
+    let l2_sent = l2.sent.lock().expect("poison").clone();
+    assert_eq!(l2_sent.len(), 1, "the send should use L2");
+    assert!(matches!(
+        crate::frame::decode_frame(&l2_sent[0]).unwrap(),
+        ReticulumFrame::Data(_)
+    ));
+    assert_eq!(l1.sent.lock().expect("poison").len(), l1_sent);
+}
+
 /// Always-accept verifier for peer store bindings in dial tests.
 #[derive(Debug)]
 struct YesVerifier;

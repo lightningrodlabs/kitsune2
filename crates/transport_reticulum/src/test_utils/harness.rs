@@ -402,6 +402,15 @@ impl FakeLink {
         )
     }
 
+    /// Like [`Self::new_proven`], with full hashes.
+    pub(crate) fn proven_from_hashes(
+        id: LinkId,
+        peer_hash: AddressHash,
+        local_dest_hash: AddressHash,
+    ) -> Arc<Self> {
+        Self::build(id, peer_hash, local_dest_hash, true)
+    }
+
     fn from_hashes(
         id: LinkId,
         peer_hash: AddressHash,
