@@ -9,7 +9,15 @@
 //!    one fetch per agent runs at a time, at most
 //!    [`MAX_CONCURRENT_FETCHES`] run at all, and an agent whose fetch
 //!    failed waits [`FETCH_RETRY_BACKOFF`] before the next one. A stub
-//!    that gets no slot is dropped; the announcer repeats its announce.
+//!    whose `created_at` is not newer than the last info fetched for
+//!    that agent is skipped, even if the peer store did not keep that
+//!    info (blocked agent, expired info). A stub that gets no slot is
+//!    dropped; the announcer repeats its announce.
+//!
+//!    The fetch then waits a random delay between
+//!    [`FETCH_JITTER_MIN`] and [`FETCH_JITTER_MAX`], so the neighbours
+//!    that hear the same announce do not all fetch at once. After the
+//!    delay it checks again whether the peer store has the info.
 //! 2. [`LinkAgentInfoFetch`] gets or opens the transport's link to the
 //!    announcer in the announce's space, the same link kitsune2 traffic
 //!    uses, and sends a `TAG_AGENT_INFO_REQUEST` frame.
@@ -40,8 +48,10 @@ use crate::routers::{
 use crate::types::Identity;
 use crate::url::identity_hash_to_url;
 use bytes::Bytes;
-use kitsune2_api::{AgentId, BoxFut, K2Error, K2Result, SpaceId, TxImpHnd};
-use std::collections::{HashMap, HashSet};
+use kitsune2_api::{
+    AgentId, BoxFut, K2Error, K2Result, SpaceId, Timestamp, TxImpHnd,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -55,6 +65,27 @@ pub(crate) const FETCH_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 
 /// How long a fetch waits for the response once the request is sent.
 pub(crate) const FETCH_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Shortest random delay before a fetch.
+pub(crate) const FETCH_JITTER_MIN: Duration = Duration::ZERO;
+
+/// Longest random delay before a fetch. Spreads the fetches of the
+/// neighbours that hear the same announce.
+pub(crate) const FETCH_JITTER_MAX: Duration = Duration::from_secs(10);
+
+/// Most agents whose last fetched `created_at` is remembered. Past
+/// this, the oldest entry is forgotten.
+pub(crate) const MAX_LAST_FETCHED_ENTRIES: usize = 4096;
+
+/// A random delay in `[min, max]`.
+pub(crate) fn random_jitter(min: Duration, max: Duration) -> Duration {
+    use rand_core::{OsRng, RngCore};
+    if max <= min {
+        return min;
+    }
+    let span = (max - min).as_millis() as u64;
+    min + Duration::from_millis(OsRng.next_u64() % (span + 1))
+}
 
 /// Most agents remembered as backing off. Past this, a failed agent is
 /// not remembered, so it may be fetched again at its next announce;
@@ -80,6 +111,8 @@ pub(crate) enum FetchDecision {
     BackingOff,
     /// [`MAX_CONCURRENT_FETCHES`] fetches are running.
     AtCapacity,
+    /// An info at least as new as the stub was fetched already.
+    AlreadyFetched,
 }
 
 /// Bounds the fetch work. See the module docs.
@@ -88,15 +121,24 @@ pub(crate) struct FetchLimiter {
     in_flight: HashSet<FetchKey>,
     /// Agents whose fetch failed, with the time they may retry.
     backoff_until: HashMap<FetchKey, Instant>,
+    /// `created_at` of the last info fetched for each agent.
+    last_fetched: HashMap<FetchKey, Timestamp>,
+    /// Keys of `last_fetched`, oldest first.
+    last_fetched_order: VecDeque<FetchKey>,
 }
 
 impl FetchLimiter {
-    /// Decide whether a fetch for `key` may start now.
+    /// Decide whether a fetch for `key`, whose stub carries
+    /// `created_at`, may start now.
     pub(crate) fn try_start(
         &mut self,
         key: &FetchKey,
+        created_at: Timestamp,
         now: Instant,
     ) -> FetchDecision {
+        if self.already_fetched(key, created_at) {
+            return FetchDecision::AlreadyFetched;
+        }
         if self.in_flight.contains(key) {
             return FetchDecision::InFlight;
         }
@@ -113,11 +155,28 @@ impl FetchLimiter {
         FetchDecision::Start
     }
 
-    /// Record that the fetch for `key` ended.
-    pub(crate) fn finish(&mut self, key: &FetchKey, ok: bool, now: Instant) {
+    /// Whether an info for `key` at least as new as `created_at` was
+    /// fetched.
+    pub(crate) fn already_fetched(
+        &self,
+        key: &FetchKey,
+        created_at: Timestamp,
+    ) -> bool {
+        self.last_fetched.get(key).is_some_and(|t| *t >= created_at)
+    }
+
+    /// Record that the fetch for `key` ended: with the `created_at` of
+    /// the info it got, or `None` if it failed.
+    pub(crate) fn finish(
+        &mut self,
+        key: &FetchKey,
+        fetched: Option<Timestamp>,
+        now: Instant,
+    ) {
         self.in_flight.remove(key);
-        if ok {
+        if let Some(created_at) = fetched {
             self.backoff_until.remove(key);
+            self.record_fetched(key, created_at);
             return;
         }
         self.backoff_until.retain(|_, until| *until > now);
@@ -125,6 +184,22 @@ impl FetchLimiter {
             self.backoff_until
                 .insert(key.clone(), now + FETCH_RETRY_BACKOFF);
         }
+    }
+
+    fn record_fetched(&mut self, key: &FetchKey, created_at: Timestamp) {
+        if let Some(t) = self.last_fetched.get_mut(key) {
+            if created_at > *t {
+                *t = created_at;
+            }
+            return;
+        }
+        if self.last_fetched.len() >= MAX_LAST_FETCHED_ENTRIES
+            && let Some(oldest) = self.last_fetched_order.pop_front()
+        {
+            self.last_fetched.remove(&oldest);
+        }
+        self.last_fetched.insert(key.clone(), created_at);
+        self.last_fetched_order.push_back(key.clone());
     }
 
     /// Number of fetches running.
@@ -372,14 +447,70 @@ mod tests {
         )
     }
 
+    fn ts() -> Timestamp {
+        Timestamp::from_micros(1_000)
+    }
+
+    #[test]
+    fn limiter_skips_stubs_not_newer_than_the_last_fetch() {
+        let mut l = FetchLimiter::default();
+        let now = Instant::now();
+        let t = ts();
+        assert_eq!(l.try_start(&key(1), t, now), FetchDecision::Start);
+        l.finish(&key(1), Some(t), now);
+        assert_eq!(l.try_start(&key(1), t, now), FetchDecision::AlreadyFetched);
+        let older = Timestamp::from_micros(t.as_micros() - 1);
+        assert_eq!(
+            l.try_start(&key(1), older, now),
+            FetchDecision::AlreadyFetched
+        );
+        let newer = Timestamp::from_micros(t.as_micros() + 1);
+        assert_eq!(l.try_start(&key(1), newer, now), FetchDecision::Start);
+    }
+
+    #[test]
+    fn limiter_last_fetched_memory_is_bounded() {
+        let mut l = FetchLimiter::default();
+        let now = Instant::now();
+        let k = |n: u32| {
+            (
+                SpaceId::from(Bytes::from_static(b"space")),
+                AgentId::from(Bytes::from(n.to_be_bytes().to_vec())),
+            )
+        };
+        for n in 0..(MAX_LAST_FETCHED_ENTRIES + 1) as u32 {
+            assert_eq!(l.try_start(&k(n), ts(), now), FetchDecision::Start);
+            l.finish(&k(n), Some(ts()), now);
+        }
+        assert_eq!(l.last_fetched.len(), MAX_LAST_FETCHED_ENTRIES);
+        // The oldest entry was forgotten, the newest kept.
+        assert_eq!(l.try_start(&k(0), ts(), now), FetchDecision::Start);
+        assert_eq!(
+            l.try_start(&k(MAX_LAST_FETCHED_ENTRIES as u32), ts(), now),
+            FetchDecision::AlreadyFetched
+        );
+    }
+
+    #[test]
+    fn jitter_stays_in_range() {
+        let min = Duration::from_millis(5);
+        let max = Duration::from_millis(9);
+        for _ in 0..100 {
+            let d = random_jitter(min, max);
+            assert!(d >= min && d <= max, "{d:?}");
+        }
+        assert_eq!(random_jitter(max, min), max);
+    }
+
     #[test]
     fn limiter_allows_one_fetch_per_agent() {
         let mut l = FetchLimiter::default();
         let now = Instant::now();
-        assert_eq!(l.try_start(&key(1), now), FetchDecision::Start);
-        assert_eq!(l.try_start(&key(1), now), FetchDecision::InFlight);
-        l.finish(&key(1), true, now);
-        assert_eq!(l.try_start(&key(1), now), FetchDecision::Start);
+        assert_eq!(l.try_start(&key(1), ts(), now), FetchDecision::Start);
+        assert_eq!(l.try_start(&key(1), ts(), now), FetchDecision::InFlight);
+        l.finish(&key(1), Some(ts()), now);
+        let newer = Timestamp::from_micros(ts().as_micros() + 1);
+        assert_eq!(l.try_start(&key(1), newer, now), FetchDecision::Start);
     }
 
     #[test]
@@ -387,27 +518,33 @@ mod tests {
         let mut l = FetchLimiter::default();
         let now = Instant::now();
         for n in 0..MAX_CONCURRENT_FETCHES as u8 {
-            assert_eq!(l.try_start(&key(n), now), FetchDecision::Start);
+            assert_eq!(l.try_start(&key(n), ts(), now), FetchDecision::Start);
         }
-        assert_eq!(l.try_start(&key(200), now), FetchDecision::AtCapacity);
+        assert_eq!(
+            l.try_start(&key(200), ts(), now),
+            FetchDecision::AtCapacity
+        );
         assert_eq!(l.in_flight(), MAX_CONCURRENT_FETCHES);
-        l.finish(&key(0), true, now);
-        assert_eq!(l.try_start(&key(200), now), FetchDecision::Start);
+        l.finish(&key(0), Some(ts()), now);
+        assert_eq!(l.try_start(&key(200), ts(), now), FetchDecision::Start);
     }
 
     #[test]
     fn limiter_backs_off_after_failure() {
         let mut l = FetchLimiter::default();
         let now = Instant::now();
-        assert_eq!(l.try_start(&key(1), now), FetchDecision::Start);
-        l.finish(&key(1), false, now);
-        assert_eq!(l.try_start(&key(1), now), FetchDecision::BackingOff);
+        assert_eq!(l.try_start(&key(1), ts(), now), FetchDecision::Start);
+        l.finish(&key(1), None, now);
+        assert_eq!(l.try_start(&key(1), ts(), now), FetchDecision::BackingOff);
         let almost = now + FETCH_RETRY_BACKOFF - Duration::from_millis(1);
-        assert_eq!(l.try_start(&key(1), almost), FetchDecision::BackingOff);
+        assert_eq!(
+            l.try_start(&key(1), ts(), almost),
+            FetchDecision::BackingOff
+        );
         // Other agents are not affected.
-        assert_eq!(l.try_start(&key(2), now), FetchDecision::Start);
+        assert_eq!(l.try_start(&key(2), ts(), now), FetchDecision::Start);
         let later = now + FETCH_RETRY_BACKOFF;
-        assert_eq!(l.try_start(&key(1), later), FetchDecision::Start);
+        assert_eq!(l.try_start(&key(1), ts(), later), FetchDecision::Start);
     }
 
     #[test]
@@ -419,8 +556,8 @@ mod tests {
                 SpaceId::from(Bytes::from_static(b"space")),
                 AgentId::from(Bytes::from(n.to_be_bytes().to_vec())),
             );
-            assert_eq!(l.try_start(&k, now), FetchDecision::Start);
-            l.finish(&k, false, now);
+            assert_eq!(l.try_start(&k, ts(), now), FetchDecision::Start);
+            l.finish(&k, None, now);
         }
         assert_eq!(l.backoff_until.len(), MAX_BACKOFF_ENTRIES);
     }

@@ -22,7 +22,9 @@
 //!   [`crate::agent_fetch`]). `put` keeps the full wire bytes of every
 //!   local info so the transport can serve them.
 
-use crate::agent_fetch::{DynAgentInfoFetch, FetchDecision, FetchLimiter};
+use crate::agent_fetch::{
+    DynAgentInfoFetch, FetchDecision, FetchLimiter, random_jitter,
+};
 use crate::announce_wire::{
     AgentInfoStub, AnnouncePayload, announce_app_data,
     classify_announce_payload, decode_announce_wire, encode_agent_info_wire,
@@ -31,7 +33,7 @@ use crate::node::{PeerBinding, ReticulumNode};
 use crate::types::Identity;
 use kitsune2_api::*;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tracing::{debug, info, trace, warn};
 
@@ -154,7 +156,13 @@ pub(crate) fn spawn_bootstrap_drain(
                         continue;
                     };
                     if let Some(fetch) = start_stub_fetch(
-                        space_id, identity, stub, binding, fetcher, &limiter,
+                        space_id,
+                        identity,
+                        stub,
+                        binding,
+                        fetcher,
+                        &limiter,
+                        node.fetch_jitter(),
                     )
                     .await
                     {
@@ -205,6 +213,11 @@ async fn insert_into_peer_store(
 
 /// Decide whether a stub needs a fetch, and if so return the fetch to
 /// run. The fetch releases its [`FetchLimiter`] slot when it ends.
+///
+/// The fetch first waits a random delay in the node's fetch jitter
+/// range (see [`ReticulumNode::fetch_jitter`]), then checks the peer
+/// store again, so neighbours that hear the same announce spread their
+/// fetches and later ones can find the info already there.
 async fn start_stub_fetch(
     space_id: SpaceId,
     identity: Identity,
@@ -212,28 +225,23 @@ async fn start_stub_fetch(
     binding: PeerBinding,
     fetcher: &DynAgentInfoFetch,
     limiter: &Arc<Mutex<FetchLimiter>>,
+    jitter: (Duration, Duration),
 ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
-    // Skip agents whose info we have at least as new as the stub's.
-    match binding.peer_store.get(stub.agent.clone()).await {
-        Ok(Some(have)) if have.created_at >= stub.created_at => {
-            trace!(
-                ?space_id,
-                agent = ?stub.agent,
-                "bootstrap drain: stub for an info we have -- skipping",
-            );
-            return None;
-        }
-        Ok(_) => {}
-        Err(e) => {
-            debug!(?e, ?space_id, "bootstrap drain: peer_store.get failed");
-        }
+    if have_info(&binding, &space_id, &stub).await.is_some() {
+        trace!(
+            ?space_id,
+            agent = ?stub.agent,
+            "bootstrap drain: stub for an info we have -- skipping",
+        );
+        return None;
     }
 
     let key = (space_id.clone(), stub.agent.clone());
-    let decision = limiter
-        .lock()
-        .expect("poison")
-        .try_start(&key, Instant::now());
+    let decision = limiter.lock().expect("poison").try_start(
+        &key,
+        stub.created_at,
+        Instant::now(),
+    );
     if decision != FetchDecision::Start {
         debug!(
             ?decision,
@@ -247,25 +255,63 @@ async fn start_stub_fetch(
     let fetcher = fetcher.clone();
     let limiter = limiter.clone();
     Some(async move {
-        let ok =
-            fetch_and_insert(&*fetcher, space_id, identity, stub, &binding)
-                .await;
+        tokio::time::sleep(random_jitter(jitter.0, jitter.1)).await;
+        // The slot holds off other fetches for this agent, but the info
+        // may have arrived another way (gossip, preflight) meanwhile.
+        let fetched = match have_info(&binding, &space_id, &stub).await {
+            Some(created_at) => {
+                debug!(
+                    ?space_id,
+                    agent = ?stub.agent,
+                    "bootstrap drain: info arrived during the fetch delay -- skipping",
+                );
+                Some(created_at)
+            }
+            None => {
+                fetch_and_insert(&*fetcher, space_id, identity, stub, &binding)
+                    .await
+            }
+        };
         limiter
             .lock()
             .expect("poison")
-            .finish(&key, ok, Instant::now());
+            .finish(&key, fetched, Instant::now());
     })
 }
 
+/// The `created_at` of the peer store's info for the stub's agent, if
+/// it is at least as new as the stub's.
+async fn have_info(
+    binding: &PeerBinding,
+    space_id: &SpaceId,
+    stub: &AgentInfoStub,
+) -> Option<Timestamp> {
+    match binding.peer_store.get(stub.agent.clone()).await {
+        Ok(Some(have)) if have.created_at >= stub.created_at => {
+            Some(have.created_at)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            debug!(?e, ?space_id, "bootstrap drain: peer_store.get failed");
+            None
+        }
+    }
+}
+
 /// Fetch the info a stub stands for, verify it, and insert it. Returns
-/// whether that worked.
+/// the fetched info's `created_at`, or `None` if the fetch failed or
+/// the info was rejected.
+///
+/// The peer store may still not keep the info (blocked agent, expired
+/// info). The returned `created_at` lets the [`FetchLimiter`] skip
+/// later stubs for it anyway.
 async fn fetch_and_insert(
     fetcher: &dyn crate::agent_fetch::AgentInfoFetch,
     space_id: SpaceId,
     identity: Identity,
     stub: AgentInfoStub,
     binding: &PeerBinding,
-) -> bool {
+) -> Option<Timestamp> {
     let wire = match fetcher
         .fetch(space_id.clone(), identity, stub.agent.clone())
         .await
@@ -279,7 +325,7 @@ async fn fetch_and_insert(
                 identity_hash = ?identity.address_hash,
                 "bootstrap drain: agent info fetch failed",
             );
-            return false;
+            return None;
         }
     };
     let signed = match decode_announce_wire(&binding.verifier, &wire) {
@@ -292,7 +338,7 @@ async fn fetch_and_insert(
                 identity_hash = ?identity.address_hash,
                 "bootstrap drain: fetched agent info failed verification -- dropping",
             );
-            return false;
+            return None;
         }
     };
     if signed.agent != stub.agent || signed.space != space_id {
@@ -304,13 +350,27 @@ async fn fetch_and_insert(
             identity_hash = ?identity.address_hash,
             "bootstrap drain: fetched agent info is for another agent or space -- dropping",
         );
-        return false;
+        return None;
+    }
+    if signed.created_at < stub.created_at {
+        // Without this, every announce of the stub would fetch the
+        // same old info again.
+        info!(
+            ?space_id,
+            agent = ?stub.agent,
+            stub_created_at = ?stub.created_at,
+            got_created_at = ?signed.created_at,
+            identity_hash = ?identity.address_hash,
+            "bootstrap drain: fetched agent info is older than its stub -- dropping",
+        );
+        return None;
     }
     debug!(
         ?space_id,
         agent = ?stub.agent,
         "bootstrap drain: fetched agent info",
     );
+    let created_at = signed.created_at;
     insert_into_peer_store(binding, signed, &space_id).await;
-    true
+    Some(created_at)
 }

@@ -384,6 +384,7 @@ async fn holochain_sized_agent_info_uses_stub_and_fetch() {
         space: &SpaceId,
     ) -> Side {
         let node = ReticulumNode::from_config(cfg.clone()).await.unwrap();
+        node.set_fetch_jitter(Duration::ZERO, Duration::ZERO);
         let (rec, _) = mk_handler();
         let tx = crate::create_reticulum_transport(cfg, rec, node.clone())
             .await
@@ -441,6 +442,7 @@ async fn holochain_sized_agent_info_uses_stub_and_fetch() {
 async fn small_agent_info_still_one_packet() {
     let endpoint = FakeEndpoint::new();
     let node = ReticulumNode::new(endpoint, AddressHash::new([0; 16]));
+    node.set_fetch_jitter(Duration::ZERO, Duration::ZERO);
     let store = Arc::new(MapPeerStore::default());
     let space = SpaceId::from(Bytes::from_static(b"alpha-space"));
     let bs = ReticulumBootstrap::new(
@@ -494,6 +496,7 @@ async fn fetch_over_fake_pair(
     let b_hash = b_identity.address_hash;
     let node_a = ReticulumNode::new(ep_a.clone(), a_hash);
     let node_b = ReticulumNode::new(ep_b.clone(), b_hash);
+    node_b.set_fetch_jitter(Duration::ZERO, Duration::ZERO);
     let config = crate::ReticulumTransportConfig {
         connect_timeout_s: 5,
         ..Default::default()
@@ -610,6 +613,7 @@ async fn stub_fetch_rejects_bad_signature() {
 async fn stub_fetch_is_bounded() {
     let endpoint = FakeEndpoint::new();
     let node = ReticulumNode::new(endpoint, AddressHash::new([0; 16]));
+    node.set_fetch_jitter(Duration::ZERO, Duration::ZERO);
     let store = Arc::new(MapPeerStore::default());
     let space = random_space();
     let _bs = ReticulumBootstrap::new(
@@ -742,5 +746,202 @@ async fn agent_info_response_over_mdu_uses_resource_path() {
             request_id: 7,
             info: Some(big),
         }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Refetch loops and fetch spreading.
+// ---------------------------------------------------------------------------
+
+/// Fetcher that serves fixed wire bytes and counts calls.
+#[derive(Default)]
+struct ServingFetch {
+    wire: Mutex<Bytes>,
+    calls: AtomicUsize,
+}
+
+impl AgentInfoFetch for ServingFetch {
+    fn fetch(
+        &self,
+        _space: SpaceId,
+        _peer: Identity,
+        _agent: AgentId,
+    ) -> BoxFut<'_, K2Result<Bytes>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let wire = self.wire.lock().expect("poison").clone();
+        Box::pin(async move { Ok(wire) })
+    }
+}
+
+/// Peer store that keeps nothing, like `MemPeerStore` for a blocked
+/// agent or an expired info.
+#[derive(Debug, Default)]
+struct DroppingPeerStore(MapPeerStore);
+
+impl PeerStore for DroppingPeerStore {
+    fn insert(
+        &self,
+        _agent_list: Vec<Arc<AgentInfoSigned>>,
+    ) -> BoxFut<'_, K2Result<()>> {
+        Box::pin(async move { Ok(()) })
+    }
+    fn remove(&self, a: AgentId) -> BoxFut<'_, K2Result<()>> {
+        self.0.remove(a)
+    }
+    fn get(
+        &self,
+        a: AgentId,
+    ) -> BoxFut<'_, K2Result<Option<Arc<AgentInfoSigned>>>> {
+        self.0.get(a)
+    }
+    fn get_all(&self) -> BoxFut<'_, K2Result<Vec<Arc<AgentInfoSigned>>>> {
+        self.0.get_all()
+    }
+    fn get_by_overlapping_storage_arc(
+        &self,
+        arc: DhtArc,
+    ) -> BoxFut<'_, K2Result<Vec<Arc<AgentInfoSigned>>>> {
+        self.0.get_by_overlapping_storage_arc(arc)
+    }
+    fn get_near_location(
+        &self,
+        loc: u32,
+        limit: usize,
+    ) -> BoxFut<'_, K2Result<Vec<Arc<AgentInfoSigned>>>> {
+        self.0.get_near_location(loc, limit)
+    }
+    fn get_by_url(
+        &self,
+        url: Url,
+    ) -> BoxFut<'_, K2Result<Vec<Arc<AgentInfoSigned>>>> {
+        self.0.get_by_url(url)
+    }
+}
+
+/// A node with a bootstrap binding for a random space and a running
+/// drain that fetches with `fetch`.
+async fn drain_with(
+    store: kitsune2_api::DynPeerStore,
+    fetch: Arc<dyn AgentInfoFetch>,
+    jitter: (Duration, Duration),
+) -> (
+    Arc<ReticulumNode>,
+    SpaceId,
+    ReticulumBootstrap,
+    tokio::task::AbortHandle,
+) {
+    let node =
+        ReticulumNode::new(FakeEndpoint::new(), AddressHash::new([0; 16]));
+    node.set_fetch_jitter(jitter.0, jitter.1);
+    let space = random_space();
+    let bs = ReticulumBootstrap::new(
+        node.clone(),
+        store,
+        Arc::new(CheckingVerifier::default()),
+        space.clone(),
+    );
+    let drain_rx = node.take_peer_discovered_rx().await.unwrap();
+    let drain = spawn_bootstrap_drain(drain_rx, node.clone(), Some(fetch));
+    (node, space, bs, drain)
+}
+
+async fn send_stub(
+    node: &ReticulumNode,
+    space: &SpaceId,
+    agent: &AgentId,
+    created_at: Timestamp,
+) {
+    let stub = encode_stub(&AgentInfoStub {
+        agent: agent.clone(),
+        created_at,
+    })
+    .unwrap();
+    node.peer_discovered_tx()
+        .send((space.clone(), fake_identity(), stub))
+        .await
+        .unwrap();
+}
+
+/// The peer store drops a blocked agent's info, so `get` never finds
+/// it. Its repeated stubs still cause only one fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_agent_stubs_fetch_at_most_once() {
+    let fetch = Arc::new(ServingFetch::default());
+    let store = Arc::new(DroppingPeerStore::default());
+    let (node, space, _bs, _drain) =
+        drain_with(store, fetch.clone(), (Duration::ZERO, Duration::ZERO))
+            .await;
+    let info = holochain_sized_info(&space, test_url(), false).await;
+    *fetch.wire.lock().expect("poison") =
+        encode_agent_info_wire(&info).unwrap();
+
+    for _ in 0..3 {
+        send_stub(&node, &space, &info.agent, info.created_at).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A peer that serves an info older than its stub is treated as a
+/// failed fetch: nothing is inserted and the agent backs off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn served_info_older_than_stub_backs_off() {
+    let fetch = Arc::new(ServingFetch::default());
+    let store = Arc::new(MapPeerStore::default());
+    let (node, space, _bs, _drain) = drain_with(
+        store.clone(),
+        fetch.clone(),
+        (Duration::ZERO, Duration::ZERO),
+    )
+    .await;
+    let info = holochain_sized_info(&space, test_url(), false).await;
+    *fetch.wire.lock().expect("poison") =
+        encode_agent_info_wire(&info).unwrap();
+    let newer = info.created_at + Duration::from_secs(1);
+
+    for _ in 0..3 {
+        send_stub(&node, &space, &info.agent, newer).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 1, "should back off");
+    assert_eq!(store.len(), 0, "an info older than its stub is dropped");
+}
+
+/// A fetch waits its jitter delay before it runs, and skips the fetch
+/// if the info reached the peer store during the delay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fetch_waits_jitter_and_skips_info_that_arrived_meanwhile() {
+    let delay = Duration::from_millis(400);
+    let fetch = Arc::new(ServingFetch::default());
+    let store = Arc::new(MapPeerStore::default());
+    let (node, space, _bs, _drain) =
+        drain_with(store.clone(), fetch.clone(), (delay, delay)).await;
+    let wanted = holochain_sized_info(&space, test_url(), false).await;
+    let arrives = holochain_sized_info(&space, test_url(), false).await;
+    *fetch.wire.lock().expect("poison") =
+        encode_agent_info_wire(&wanted).unwrap();
+
+    let start = std::time::Instant::now();
+    send_stub(&node, &space, &wanted.agent, wanted.created_at).await;
+    send_stub(&node, &space, &arrives.agent, arrives.created_at).await;
+
+    // Within the delay: no fetch yet. `arrives` reaches the store
+    // another way.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        fetch.calls.load(Ordering::SeqCst),
+        0,
+        "fetched before delay"
+    );
+    store.insert(vec![arrives.clone()]).await.unwrap();
+
+    wait_until("the delayed fetch", || store.find(&wanted.agent).is_some())
+        .await;
+    assert!(start.elapsed() >= delay);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        fetch.calls.load(Ordering::SeqCst),
+        1,
+        "only the unsatisfied stub is fetched"
     );
 }

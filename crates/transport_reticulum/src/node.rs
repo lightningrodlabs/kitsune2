@@ -58,6 +58,9 @@ pub struct ReticulumNode {
     /// agent. Served to peers that fetch an info whose announce
     /// carried only a stub.
     local_agent_infos: LocalAgentInfos,
+    /// Range of the random delay before an agent info fetch. Tests
+    /// set it to zero.
+    fetch_jitter: RwLock<(std::time::Duration, std::time::Duration)>,
     /// Per-space binding registered by each `ReticulumBootstrap`
     /// instance — where discovered peers get inserted, and the
     /// `Verifier` used to decode announce app_data.
@@ -93,6 +96,10 @@ impl ReticulumNode {
             peer_discovered_rx: tokio::sync::Mutex::new(Some(rx)),
             my_agent_infos: RwLock::new(HashMap::new()),
             local_agent_infos: Arc::new(RwLock::new(HashMap::new())),
+            fetch_jitter: RwLock::new((
+                crate::agent_fetch::FETCH_JITTER_MIN,
+                crate::agent_fetch::FETCH_JITTER_MAX,
+            )),
             peer_space_bindings: RwLock::new(HashMap::new()),
         })
     }
@@ -251,6 +258,24 @@ impl ReticulumNode {
             .entry(space_id)
             .or_default()
             .insert(agent, bytes);
+    }
+
+    /// Range of the random delay before an agent info fetch.
+    pub(crate) fn fetch_jitter(
+        &self,
+    ) -> (std::time::Duration, std::time::Duration) {
+        *self.fetch_jitter.read().expect("poison")
+    }
+
+    /// Test hook: set the range of the random delay before an agent
+    /// info fetch.
+    #[cfg(test)]
+    pub(crate) fn set_fetch_jitter(
+        &self,
+        min: std::time::Duration,
+        max: std::time::Duration,
+    ) {
+        *self.fetch_jitter.write().expect("poison") = (min, max);
     }
 
     /// The local agent infos served to fetching peers (shared).
