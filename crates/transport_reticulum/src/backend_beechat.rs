@@ -41,7 +41,7 @@ use kitsune2_api::{BoxFut, K2Error, K2Result};
 use reticulum::destination::SingleOutputDestination;
 use std::sync::Arc;
 use tokio::sync::{Mutex as TokioMutex, broadcast, mpsc};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// Shared handle to a live `reticulum::transport::Transport`.
 pub(crate) type SharedTransport =
@@ -400,7 +400,7 @@ fn spawn_announce_bridge(
                     let _ = tx.send(info);
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(n, "announce bridge lagged");
+                    debug!(n, "announce bridge lagged");
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     debug!("announce bridge closed");
@@ -524,7 +524,7 @@ fn spawn_inbound_link_bridge(
                     LinkEvent::Proof(_) => {}
                 },
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(n, "inbound link bridge lagged");
+                    debug!(n, "inbound link bridge lagged");
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     debug!("inbound link bridge closed");
@@ -629,7 +629,7 @@ fn spawn_outbound_link_bridge(
                     LinkEvent::Proof(_) | LinkEvent::RemoteIdentified(_) => {}
                 },
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(n, "outbound link bridge lagged");
+                    debug!(n, "outbound link bridge lagged");
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     debug!("outbound link bridge closed");

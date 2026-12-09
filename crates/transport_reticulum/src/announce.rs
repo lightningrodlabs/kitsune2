@@ -119,7 +119,7 @@ pub fn spawn_announce_listener(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(n, "Announce listener lagged, dropped {n} events");
+                    debug!(n, "Announce listener lagged, dropped {n} events");
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     debug!("Announce broadcast channel closed");

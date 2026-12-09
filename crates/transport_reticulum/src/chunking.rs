@@ -10,7 +10,7 @@
 //! monotonically increasing `sequence_id` (u32, see [`LinkChunkState`]).
 //! The receiver keeps one in-flight reassembly slot per link (see
 //! [`LinkRecvState`]) — a second sequence arriving while the first
-//! is still incomplete evicts it with a `warn!`. See §5 / §6 of
+//! is still incomplete evicts it with a `debug!`. See §5 / §6 of
 //! `PLAN-beechat-chunking.md` for the full design rationale.
 //!
 //! Every function in this module is **pure** (no async, no I/O, no
@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
-use tracing::{trace, warn};
+use tracing::{debug, trace};
 
 /// Minimum plaintext MDU the chunker will accept. Anything smaller
 /// would mean the per-fragment payload cap is < 55 bytes, at which
@@ -209,7 +209,7 @@ pub(crate) enum IngestResult {
     /// Fragment completed the sequence; here's the reassembled payload.
     Completed(Bytes),
     /// Fragment was rejected — logs have already been emitted at
-    /// `warn!` or `trace!` level as appropriate. The caller should
+    /// `debug!` or `trace!` level as appropriate. The caller should
     /// simply drop the frame.
     Rejected,
 }
@@ -232,9 +232,9 @@ pub(crate) struct Fragment {
 ///
 /// Invariants enforced:
 /// - A new `sequence_id` on a link with a different incomplete
-///   in-flight sequence evicts the old one (with a `warn!`).
+///   in-flight sequence evicts the old one (with a `debug!`).
 /// - A fragment whose `fragment_count` disagrees with the in-flight
-///   sequence's `fragment_count` is rejected (`warn!`).
+///   sequence's `fragment_count` is rejected (`debug!`).
 /// - Duplicate fragments (same index) are silently dropped at
 ///   `trace!` level.
 /// - `max_frame_bytes` is enforced cumulatively on the receive side
@@ -257,7 +257,7 @@ pub(crate) fn ingest_fragment(
     // `fragment_index >= fragment_count`, but re-assert here because
     // `ingest_fragment` is also a callable unit-test entry point.
     if fragment_count < 2 {
-        warn!(
+        debug!(
             ?link_id,
             sequence_id,
             fragment_count,
@@ -266,7 +266,7 @@ pub(crate) fn ingest_fragment(
         return IngestResult::Rejected;
     }
     if fragment_index >= fragment_count {
-        warn!(
+        debug!(
             ?link_id,
             sequence_id,
             fragment_index,
@@ -286,7 +286,7 @@ pub(crate) fn ingest_fragment(
         Some(inf) => {
             if inf.sequence_id == sequence_id {
                 if inf.fragment_count != fragment_count {
-                    warn!(
+                    debug!(
                         ?link_id,
                         sequence_id,
                         inflight_count = inf.fragment_count,
@@ -299,7 +299,7 @@ pub(crate) fn ingest_fragment(
             } else {
                 // New sequence on a link that already has an incomplete
                 // one — evict the old one.
-                warn!(
+                debug!(
                     ?link_id,
                     dropped_seq = inf.sequence_id,
                     received = inf.received_count,
@@ -330,7 +330,7 @@ pub(crate) fn ingest_fragment(
 
     let projected_total = inflight.total_buffered_bytes + payload.len();
     if projected_total > max_frame_bytes {
-        warn!(
+        debug!(
             ?link_id,
             sequence_id,
             projected_total,
@@ -369,7 +369,7 @@ pub(crate) fn sweep_expired(
         if let Some(inf) = link_state.inflight.as_ref()
             && now.duration_since(inf.started_at) >= timeout
         {
-            warn!(
+            debug!(
                 ?link_id,
                 sequence_id = inf.sequence_id,
                 received = inf.received_count,

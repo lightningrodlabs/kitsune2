@@ -38,7 +38,7 @@ use rand_core::OsRng;
 use rns_transport::destination::new_out;
 use std::sync::Arc;
 use tokio::sync::{Mutex as TokioMutex, broadcast, mpsc};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// Shared handle to a live `rns_transport::Transport`.
 pub(crate) type SharedTransport =
@@ -352,7 +352,7 @@ fn spawn_announce_bridge(
                     let _ = tx.send(info);
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(n, "announce bridge lagged");
+                    debug!(n, "announce bridge lagged");
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     debug!("announce bridge closed");
@@ -502,7 +502,7 @@ fn spawn_inbound_bridge(
                         LinkEvent::Data(_) => None,
                     },
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!(n, "inbound link bridge lagged");
+                        debug!(n, "inbound link bridge lagged");
                         None
                     }
                     Err(broadcast::error::RecvError::Closed) => {
@@ -513,7 +513,7 @@ fn spawn_inbound_bridge(
                 ev = streams.data.recv() => match ev {
                     Ok(ev) => received_data_item(ev),
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!(n, "received-data bridge lagged");
+                        debug!(n, "received-data bridge lagged");
                         None
                     }
                     Err(broadcast::error::RecvError::Closed) => {
@@ -524,7 +524,7 @@ fn spawn_inbound_bridge(
                 ev = streams.resources.recv() => match ev {
                     Ok(ev) => resource_item(ev),
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!(n, "resource bridge lagged");
+                        debug!(n, "resource bridge lagged");
                         None
                     }
                     Err(broadcast::error::RecvError::Closed) => {
@@ -678,7 +678,7 @@ fn spawn_outbound_link_bridge(
                     LinkEvent::Data(_) | LinkEvent::PeerIdentified(_) => {}
                 },
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(n, "outbound link bridge lagged");
+                    debug!(n, "outbound link bridge lagged");
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     debug!("outbound link bridge closed");

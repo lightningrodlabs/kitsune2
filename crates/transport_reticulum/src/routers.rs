@@ -559,7 +559,7 @@ async fn drain_pending_data(
     );
     for bytes in queued {
         if let Err(e) = handler.recv_data(peer_url.clone(), bytes).await {
-            warn!(
+            debug!(
                 ?e,
                 ?peer_url,
                 "recv_data failed while draining buffered frame"
@@ -1065,7 +1065,7 @@ async fn dispatch_data_frame(
         if peer_state.push_pending(bytes) {
             debug!(?peer_url, "data frame before preflight ready -- buffering");
         } else {
-            warn!(
+            debug!(
                 ?peer_url,
                 cap = crate::peer_state::MAX_PENDING_DATA_FRAMES,
                 "pending-data cap hit -- dropping frame"
