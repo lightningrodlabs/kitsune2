@@ -128,6 +128,7 @@ fn cfg_with_interface(
         link_idle_timeout_s: 60,
         chunk_reassembly_timeout_s: 30,
         beechat: Default::default(),
+        lxmf: Default::default(),
     }
 }
 

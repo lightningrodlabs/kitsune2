@@ -86,3 +86,63 @@ beechat:
         assert!(plans.iter().all(|p| p.broadcast), "{plans:?}");
     }
 }
+
+/// `lxmf.transportEnabled` parses and reaches the LXMF-rs transport.
+#[test]
+fn lxmf_transport_enabled_parses() {
+    let yaml = r#"
+interfaces:
+  - type: tcpServer
+    bind: "127.0.0.1:4242"
+lxmf:
+  transportEnabled: true
+"#;
+    let config: ReticulumTransportConfig = yaml_serde::from_str(yaml).unwrap();
+    assert_eq!(config.lxmf.transport_enabled, Some(true));
+    config.validate().unwrap();
+}
+
+/// A config written before the `lxmf` section existed still parses,
+/// and leaves the LXMF-rs default in place.
+#[test]
+fn config_without_lxmf_section_parses() {
+    let yaml = r#"
+interfaces:
+  - type: tcpClient
+    target: "127.0.0.1:4242"
+beechat:
+  retransmit: true
+"#;
+    let config: ReticulumTransportConfig = yaml_serde::from_str(yaml).unwrap();
+    assert_eq!(config.lxmf, ReticulumLxmfConfig::default());
+    assert_eq!(config.lxmf.transport_enabled, None);
+    config.validate().unwrap();
+}
+
+/// The `lxmf.transport_enabled` value reaches the LXMF-rs `Transport`,
+/// and `None` keeps the LXMF-rs default (off).
+#[cfg(all(feature = "backend-lxmf", not(feature = "backend-beechat")))]
+#[tokio::test]
+async fn lxmf_transport_enabled_reaches_transport() {
+    use rand_core::OsRng;
+    use rns_transport::identity::PrivateIdentity;
+
+    async fn enabled(value: Option<bool>) -> bool {
+        let config = ReticulumTransportConfig {
+            lxmf: ReticulumLxmfConfig {
+                transport_enabled: value,
+            },
+            ..Default::default()
+        };
+        let identity = PrivateIdentity::new_from_rand(OsRng);
+        let tc =
+            crate::backend_lxmf::build_transport_config(&config, &identity);
+        rns_transport::transport::Transport::new(tc)
+            .transport_enabled()
+            .await
+    }
+
+    assert!(enabled(Some(true)).await);
+    assert!(!enabled(Some(false)).await);
+    assert!(!enabled(None).await);
+}

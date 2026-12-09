@@ -87,8 +87,8 @@ use tokio::task::AbortHandle;
 use tracing::{debug, info, warn};
 
 pub use config::{
-    ReticulumInterfaceConfig, ReticulumTransportConfig,
-    ReticulumTransportModConfig,
+    ReticulumBeechatConfig, ReticulumInterfaceConfig, ReticulumLxmfConfig,
+    ReticulumTransportConfig, ReticulumTransportModConfig,
 };
 pub use node::ReticulumNode;
 

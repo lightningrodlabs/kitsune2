@@ -203,6 +203,7 @@ fn k2_config() -> ReticulumTransportConfig {
         link_idle_timeout_s: 60,
         chunk_reassembly_timeout_s: 30,
         beechat: Default::default(),
+        lxmf: Default::default(),
     }
 }
 

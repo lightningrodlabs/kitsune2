@@ -110,6 +110,39 @@ pub struct ReticulumTransportConfig {
     #[serde(default)]
     #[schemars(default)]
     pub beechat: ReticulumBeechatConfig,
+
+    /// LXMF-rs-backend-specific settings.
+    ///
+    /// Fields here only take effect when the `backend-lxmf` feature is
+    /// the active backend; the Beechat backend ignores them. Each field
+    /// is an `Option`: `None` leaves the LXMF-rs default in place.
+    #[serde(default)]
+    #[schemars(default)]
+    pub lxmf: ReticulumLxmfConfig,
+}
+
+/// LXMF-rs-backend-only extras.
+///
+/// `None` means "leave the LXMF-rs default in place".
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct ReticulumLxmfConfig {
+    /// Enable Reticulum transport mode, so this node relays packets
+    /// for other nodes. This is Reticulum's `enable_transport` setting.
+    ///
+    /// The LXMF-rs default is `false`: the node serves only its own
+    /// destinations and links.
+    #[schemars(default)]
+    pub transport_enabled: Option<bool>,
 }
 
 /// Beechat-backend-only extras.
@@ -235,6 +268,7 @@ impl Default for ReticulumTransportConfig {
             link_idle_timeout_s: 600,
             chunk_reassembly_timeout_s: 30,
             beechat: ReticulumBeechatConfig::default(),
+            lxmf: ReticulumLxmfConfig::default(),
         }
     }
 }

@@ -154,6 +154,7 @@ async fn make_kitsune_node(node: Arc<ReticulumNode>) -> DynKitsune {
                 link_idle_timeout_s: 60,
                 chunk_reassembly_timeout_s: 30,
                 beechat: Default::default(),
+                lxmf: Default::default(),
             },
         })
         .unwrap();

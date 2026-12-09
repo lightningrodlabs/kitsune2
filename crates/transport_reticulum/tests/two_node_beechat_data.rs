@@ -126,6 +126,7 @@ fn make_config(
         link_idle_timeout_s: 60,
         chunk_reassembly_timeout_s: 30,
         beechat: Default::default(),
+        lxmf: Default::default(),
     }
 }
 

@@ -56,6 +56,21 @@ pub(crate) async fn create_endpoint_from_config(
     config: &ReticulumTransportConfig,
     identity: PrivateIdentity,
 ) -> K2Result<DynEndpoint> {
+    let transport_config = build_transport_config(config, &identity);
+
+    let transport = rns_transport::transport::Transport::new(transport_config);
+    let transport = Arc::new(TokioMutex::new(transport));
+
+    start_interfaces(&transport, &config.interfaces).await?;
+
+    Ok(Arc::new(RealEndpoint::new(transport, identity).await))
+}
+
+/// Build the LXMF-rs `TransportConfig` from a `ReticulumTransportConfig`.
+pub(crate) fn build_transport_config(
+    config: &ReticulumTransportConfig,
+    identity: &PrivateIdentity,
+) -> rns_transport::transport::TransportConfig {
     let identity_hash = identity.as_identity().address_hash;
 
     // `broadcast: true` is load-bearing. rns's internal `path_table`
@@ -74,20 +89,17 @@ pub(crate) async fn create_endpoint_from_config(
     // regression target.
     let mut transport_config = rns_transport::transport::TransportConfig::new(
         format!("kitsune2-{}", identity_hash.to_hex_string()),
-        &identity,
+        identity,
         true,
     );
     transport_config
         .set_link_idle_timeout_secs(config.link_idle_timeout_s as u64);
     transport_config
         .set_link_proof_timeout_secs(config.connect_timeout_s as u64);
-
-    let transport = rns_transport::transport::Transport::new(transport_config);
-    let transport = Arc::new(TokioMutex::new(transport));
-
-    start_interfaces(&transport, &config.interfaces).await?;
-
-    Ok(Arc::new(RealEndpoint::new(transport, identity).await))
+    if let Some(v) = config.lxmf.transport_enabled {
+        transport_config.set_transport_enabled(v);
+    }
+    transport_config
 }
 
 /// Serialize a `PrivateIdentity` to bytes for on-disk persistence.
