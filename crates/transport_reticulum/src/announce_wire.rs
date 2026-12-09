@@ -35,9 +35,28 @@
 //! are the verbatim output of [`AgentInfoSigned::get_encoded`] — the
 //! exact material the signature was computed over — so verification
 //! succeeds after reconstruction.
+//!
+//! # Stub for agent infos that do not fit
+//!
+//! A real Holochain agent info encodes to more than
+//! [`MAX_ENCODED_BYTES`]: its 32-byte agent and space ids do not
+//! compress. For such an info the announce carries a stub instead:
+//!
+//! ```text
+//! | 0xFF marker | 0x01 version | created_at i64 BE micros | agent id (rest) |
+//! ```
+//!
+//! A DEFLATE stream never starts with `0xFF`: its low three bits give
+//! block type 3, which is reserved, so an old decoder fails at inflate
+//! and drops the stub. A receiver that lacks the agent's info, or has
+//! one older than `created_at`, fetches the full info over a link (see
+//! [`crate::agent_fetch`]). The fetched bytes use the full wire format
+//! above, without the size cap.
 
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
-use kitsune2_api::{AgentInfoSigned, DynVerifier, K2Error, K2Result};
+use kitsune2_api::{
+    AgentId, AgentInfoSigned, DynVerifier, K2Error, K2Result, Timestamp,
+};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use tracing::debug;
@@ -49,15 +68,42 @@ use tracing::debug;
 /// return a clean `K2Error` before handing an oversize payload to
 /// rns, which would otherwise surface as `RnsError::OutOfMemory`
 /// from `PacketDataBuffer::write`.
-const MAX_ENCODED_BYTES: usize = 316;
+pub(crate) const MAX_ENCODED_BYTES: usize = 316;
 
-/// Encode an `AgentInfoSigned` for rns announce `app_data`.
-///
-/// Takes the raw signed JSON bytes + raw signature bytes (no outer
-/// JSON wrapping, no base64), DEFLATEs the pair. The returned bytes
-/// are intended to be stored via `ReticulumNode::set_my_agent_info`
-/// and pulled by the announce publisher.
-pub fn encode_announce_wire(info: &AgentInfoSigned) -> K2Result<bytes::Bytes> {
+/// First byte of a stub. Never the first byte of a DEFLATE stream.
+pub(crate) const STUB_MARKER: u8 = 0xFF;
+
+/// Stub format version.
+pub(crate) const STUB_VERSION: u8 = 1;
+
+/// Stub header: marker (1) + version (1) + created_at (8).
+const STUB_HEADER_BYTES: usize = 1 + 1 + 8;
+
+/// What an announce for an agent info that did not fit carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentInfoStub {
+    /// The agent the full info belongs to.
+    pub agent: AgentId,
+    /// `created_at` of the full info.
+    pub created_at: Timestamp,
+}
+
+/// Announce `app_data`, classified.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AnnouncePayload<'a> {
+    /// A full agent info in the wire format; decode it with
+    /// [`decode_announce_wire`].
+    Full(&'a [u8]),
+    /// A stub: fetch the full info over a link.
+    Stub(AgentInfoStub),
+}
+
+/// Encode an `AgentInfoSigned` in the full wire format, with no size
+/// cap. Used for fetch responses and as the announce `app_data` when
+/// it fits [`MAX_ENCODED_BYTES`].
+pub(crate) fn encode_agent_info_wire(
+    info: &AgentInfoSigned,
+) -> K2Result<bytes::Bytes> {
     let agent_info_json = info.get_encoded().as_bytes();
     let signature = info.get_signature();
     let sig_len = signature.len();
@@ -86,14 +132,90 @@ pub fn encode_announce_wire(info: &AgentInfoSigned) -> K2Result<bytes::Bytes> {
         budget = MAX_ENCODED_BYTES,
         "announce wire: encoded AgentInfoSigned"
     );
-    if compressed.len() > MAX_ENCODED_BYTES {
+    Ok(bytes::Bytes::from(compressed))
+}
+
+/// Encode the stub for an `AgentInfoSigned`.
+pub(crate) fn encode_stub(stub: &AgentInfoStub) -> K2Result<bytes::Bytes> {
+    let agent: &[u8] = stub.agent.as_ref();
+    if agent.is_empty() {
+        return Err(K2Error::other("announce stub: empty agent id"));
+    }
+    let len = STUB_HEADER_BYTES + agent.len();
+    if len > MAX_ENCODED_BYTES {
         return Err(K2Error::other(format!(
-            "announce wire: encoded {} bytes exceeds MAX_ENCODED_BYTES {}",
-            compressed.len(),
-            MAX_ENCODED_BYTES,
+            "announce stub: {len} bytes exceeds MAX_ENCODED_BYTES {MAX_ENCODED_BYTES}"
         )));
     }
-    Ok(bytes::Bytes::from(compressed))
+    let mut out = Vec::with_capacity(len);
+    out.push(STUB_MARKER);
+    out.push(STUB_VERSION);
+    out.extend_from_slice(&stub.created_at.as_micros().to_be_bytes());
+    out.extend_from_slice(agent);
+    Ok(bytes::Bytes::from(out))
+}
+
+/// Encode an `AgentInfoSigned` for rns announce `app_data`.
+///
+/// Returns the full wire format when it fits the announce budget
+/// (`MAX_ENCODED_BYTES`), otherwise a stub (see the module docs). The
+/// returned bytes are intended to be stored via `ReticulumNode::set_my_agent_info` and
+/// pulled by the announce publisher.
+pub fn encode_announce_wire(info: &AgentInfoSigned) -> K2Result<bytes::Bytes> {
+    let full = encode_agent_info_wire(info)?;
+    announce_app_data(info, &full)
+}
+
+/// [`encode_announce_wire`] for an info whose full wire bytes are
+/// already encoded.
+pub(crate) fn announce_app_data(
+    info: &AgentInfoSigned,
+    full: &bytes::Bytes,
+) -> K2Result<bytes::Bytes> {
+    if full.len() <= MAX_ENCODED_BYTES {
+        return Ok(full.clone());
+    }
+    debug!(
+        encoded_bytes = full.len(),
+        budget = MAX_ENCODED_BYTES,
+        "announce wire: agent info does not fit, announcing a stub"
+    );
+    encode_stub(&AgentInfoStub {
+        agent: info.agent.clone(),
+        created_at: info.created_at,
+    })
+}
+
+/// Classify announce `app_data` as a full agent info or a stub.
+///
+/// Only the stub is parsed here. A full payload is returned as is, for
+/// [`decode_announce_wire`] with the space's verifier.
+pub(crate) fn classify_announce_payload(
+    input: &[u8],
+) -> K2Result<AnnouncePayload<'_>> {
+    if input.first() != Some(&STUB_MARKER) {
+        return Ok(AnnouncePayload::Full(input));
+    }
+    if input.len() < STUB_HEADER_BYTES + 1 {
+        return Err(K2Error::other("announce stub: truncated"));
+    }
+    if input[1] != STUB_VERSION {
+        return Err(K2Error::other(format!(
+            "announce stub: unknown version {}",
+            input[1]
+        )));
+    }
+    let created_at = i64::from_be_bytes(
+        input[2..STUB_HEADER_BYTES]
+            .try_into()
+            .expect("slice of 8 bytes"),
+    );
+    Ok(AnnouncePayload::Stub(AgentInfoStub {
+        agent: AgentId::from(bytes::Bytes::copy_from_slice(
+            &input[STUB_HEADER_BYTES..],
+        )),
+        created_at: Timestamp::from_micros(created_at),
+    }))
 }
 
 /// Decode an announce `app_data` blob back into an `AgentInfoSigned`.

@@ -178,7 +178,7 @@ async fn drain_inserts_decoded_agent_info_into_peer_store() {
         node.peer_discovered_tx().clone(),
     );
     let drain_rx = node.take_peer_discovered_rx().await.unwrap();
-    let _hd = spawn_bootstrap_drain(drain_rx, node.clone());
+    let _hd = spawn_bootstrap_drain(drain_rx, node.clone(), None);
 
     // Fabricate a signed AgentInfo and encode it as the announce app_data.
     let signed = mk_signed(2, space.clone()).await;
@@ -233,7 +233,7 @@ async fn drain_skips_empty_app_data() {
         node.peer_discovered_tx().clone(),
     );
     let drain_rx = node.take_peer_discovered_rx().await.unwrap();
-    let _hd = spawn_bootstrap_drain(drain_rx, node.clone());
+    let _hd = spawn_bootstrap_drain(drain_rx, node.clone(), None);
 
     // Announce with empty app_data -- listener still forwards it but
     // the drain should skip the peer_store insert.

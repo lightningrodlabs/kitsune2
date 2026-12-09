@@ -27,7 +27,7 @@ use std::time::Duration;
 /// iroh harness's MockTxHandler this stays scoped to what the Reticulum
 /// router tests actually inspect.
 #[derive(Debug, Default)]
-struct RecordingHandler {
+pub(super) struct RecordingHandler {
     peer_connects: Mutex<Vec<Url>>,
     peer_disconnects: Mutex<Vec<(Url, Option<String>)>>,
     recvd: Mutex<Vec<(Url, Bytes)>>,
@@ -68,7 +68,7 @@ impl TxHandler for RecordingHandler {
     }
 }
 
-fn mk_handler() -> (Arc<RecordingHandler>, Arc<TxImpHnd>) {
+pub(super) fn mk_handler() -> (Arc<RecordingHandler>, Arc<TxImpHnd>) {
     let rec = Arc::new(RecordingHandler {
         outgoing_preflight: Bytes::from_static(b"preflight-out"),
         ..Default::default()
@@ -196,7 +196,12 @@ async fn data_router_buffers_frames_until_preflight_ready() {
 
     // Now spawn the data router.
     let data_rx = endpoint.recv_resource_data().await.unwrap();
-    let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
+    let _hd = spawn_data_router(
+        data_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+    );
 
     // Inject a Data frame BEFORE remote's preflight has arrived —
     // `local_sent` is true (links router ran start_preflight) but
@@ -296,7 +301,12 @@ async fn data_router_buffer_cap_drops_excess() {
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let data_rx = endpoint.recv_resource_data().await.unwrap();
-    let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
+    let _hd = spawn_data_router(
+        data_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+    );
 
     // Inject cap + 5 Data frames; only MAX_PENDING_DATA_FRAMES should
     // land in the queue.
@@ -347,7 +357,12 @@ async fn data_router_drains_buffered_frames_under_main_url_after_preflight() {
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let data_rx = endpoint.recv_resource_data().await.unwrap();
-    let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
+    let _hd = spawn_data_router(
+        data_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+    );
 
     // Buffer a Data frame first.
     // Shape the inner as a K2Proto::Preflight so the recording handler
@@ -416,7 +431,12 @@ async fn data_router_flips_preflight_state_to_ready() {
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let data_rx = endpoint.recv_resource_data().await.unwrap();
-    let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
+    let _hd = spawn_data_router(
+        data_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+    );
 
     // Inject an incoming Preflight frame. The inner bytes must be a
     // valid encoded K2Proto with ty=Preflight; handler.recv_data
@@ -494,7 +514,12 @@ async fn data_router_rejects_preflight_claiming_other_identity_on_proven_link()
         AddressHash::new([0u8; 16]),
     );
     let data_rx = endpoint.recv_resource_data().await.unwrap();
-    let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
+    let _hd = spawn_data_router(
+        data_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+    );
 
     // Peer A (0xaa) is linked and has completed its side of preflight.
     let link_a = FakeLink::new(0x11, 0xaa, 0x77);
@@ -585,7 +610,12 @@ async fn data_router_accepts_matching_preflight_on_proven_link() {
         AddressHash::new([0u8; 16]),
     );
     let data_rx = endpoint.recv_resource_data().await.unwrap();
-    let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
+    let _hd = spawn_data_router(
+        data_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+    );
 
     let link = FakeLink::new(0x11, 0xaa, 0x77);
     endpoint.inject_link(link.clone()).await;
@@ -967,7 +997,12 @@ async fn data_router_reassembles_chunked_sequence() {
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let data_rx = endpoint.recv_resource_data().await.unwrap();
-    let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
+    let _hd = spawn_data_router(
+        data_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+    );
 
     // Bring the peer to preflight-Ready by delivering an inbound
     // Preflight. The claimed main identity (0xbb) matches the link's
@@ -1071,7 +1106,12 @@ async fn remove_link_clears_chunk_state() {
     // Seed recv-side state by injecting one fragment of a 2-fragment
     // sequence.
     let data_rx = endpoint.recv_resource_data().await.unwrap();
-    let _hd = spawn_data_router(data_rx, state.clone(), hnd.clone());
+    let _hd = spawn_data_router(
+        data_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+    );
     let one_of_two =
         crate::frame::encode_chunked_fragment(42, 0, 2, &[0x11u8; 100]);
     endpoint.inject_data(link.id(), one_of_two).await;
@@ -1112,7 +1152,7 @@ async fn remove_link_clears_chunk_state() {
 /// Space handler that records notifies and grants every peer access,
 /// so a notify that reached kitsune2 would be delivered, not gated.
 #[derive(Debug, Default)]
-struct RecordingSpaceHandler {
+pub(super) struct RecordingSpaceHandler {
     notifies: Mutex<Vec<(Url, Bytes)>>,
 }
 
@@ -1146,7 +1186,7 @@ fn fast_config() -> crate::ReticulumTransportConfig {
 }
 
 /// Poll `f` every 10 ms until it returns true, panicking after 5 s.
-async fn wait_until(what: &str, f: impl Fn() -> bool) {
+pub(super) async fn wait_until(what: &str, f: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !f() {
         assert!(
@@ -1487,7 +1527,7 @@ impl kitsune2_api::PeerStore for KnowsEveryonePeerStore {
     }
 }
 
-fn space_hex(space_id: &SpaceId) -> String {
+pub(super) fn space_hex(space_id: &SpaceId) -> String {
     space_id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1708,6 +1748,7 @@ mod real_identity {
             ep_b.recv_resource_data().await.unwrap(),
             state.clone(),
             hnd_b.clone(),
+            ep_b.clone(),
         );
         let _hc = spawn_close_router(
             ep_b.recv_link_closures().await.unwrap(),

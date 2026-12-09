@@ -23,6 +23,19 @@
 //! | 0x02 | sequence_id   | frag_index  | frag_count  | fragment_payload  |
 //! | 1 B  | 4 B  (u32 BE) | 2 B  (u16)  | 2 B  (u16)  | Var               |
 //! +------+---------------+-------------+-------------+-------------------+
+//!
+//! Agent Info Request (see `agent_fetch.rs`):
+//! +------+---------------+----------+
+//! | 0x03 | request_id    | agent id |
+//! | 1 B  | 4 B  (u32 BE) | Var      |
+//! +------+---------------+----------+
+//!
+//! Agent Info Response:
+//! +------+---------------+--------------------+--------------------+
+//! | 0x04 | request_id    | status             | agent info (wire)  |
+//! | 1 B  | 4 B  (u32 BE) | 1 B (0 found,      | Var, only if found |
+//! |      |               |      1 not found)  |                    |
+//! +------+---------------+--------------------+--------------------+
 //! ```
 //!
 //! The preflight frame carries the sender's **main** identity address
@@ -39,6 +52,12 @@
 //! reassembly is owned by [`crate::chunking`]. A single-fragment
 //! Data payload always uses `TAG_DATA` directly — `TAG_CHUNKED` with
 //! `fragment_count = 1` is malformed and rejected on decode.
+//!
+//! `TAG_AGENT_INFO_REQUEST` asks the peer for the agent info of one of
+//! its agents in the link's space; `TAG_AGENT_INFO_RESPONSE` answers
+//! it. The agent info uses the full announce wire format
+//! ([`crate::announce_wire`]). Both are transport frames, handled by
+//! the data router and never passed to kitsune2.
 
 use crate::types::AddressHash;
 use bytes::Bytes;
@@ -50,6 +69,16 @@ const TAG_PREFLIGHT: u8 = 0x00;
 pub(crate) const TAG_DATA: u8 = 0x01;
 /// Tag byte for one fragment of a chunked Data payload.
 pub(crate) const TAG_CHUNKED: u8 = 0x02;
+
+/// Tag byte for an agent info request.
+pub(crate) const TAG_AGENT_INFO_REQUEST: u8 = 0x03;
+/// Tag byte for an agent info response.
+pub(crate) const TAG_AGENT_INFO_RESPONSE: u8 = 0x04;
+
+/// Response status: the agent info follows.
+const AGENT_INFO_FOUND: u8 = 0;
+/// Response status: the peer has no agent info for that agent.
+const AGENT_INFO_NOT_FOUND: u8 = 1;
 
 /// Fixed header size of a `TAG_CHUNKED` frame: tag (1) + sequence_id
 /// (4) + fragment_index (2) + fragment_count (2).
@@ -77,6 +106,21 @@ pub(crate) enum ReticulumFrame {
         fragment_index: u16,
         fragment_count: u16,
         payload: Bytes,
+    },
+    /// Ask the peer for the agent info of `agent` in the link's space.
+    AgentInfoRequest {
+        /// Echoed in the response.
+        request_id: u32,
+        /// The agent whose info is wanted. Never empty.
+        agent: Bytes,
+    },
+    /// Answer to an [`ReticulumFrame::AgentInfoRequest`].
+    AgentInfoResponse {
+        /// The request's id.
+        request_id: u32,
+        /// The agent info in the full announce wire format, or `None`
+        /// when the peer has none for that agent.
+        info: Option<Bytes>,
     },
 }
 
@@ -132,6 +176,43 @@ pub(crate) fn encode_frame(
                 *fragment_count,
                 payload,
             ))
+        }
+        ReticulumFrame::AgentInfoRequest { request_id, agent } => {
+            if agent.is_empty() {
+                return Err(K2Error::other(
+                    "Reticulum agent info request with empty agent id",
+                ));
+            }
+            let total = 1 + 4 + agent.len();
+            if total > max_frame_bytes {
+                return Err(K2Error::other(format!(
+                    "Reticulum agent info request too large: {total} > {max_frame_bytes}"
+                )));
+            }
+            let mut buf = Vec::with_capacity(total);
+            buf.push(TAG_AGENT_INFO_REQUEST);
+            buf.extend_from_slice(&request_id.to_be_bytes());
+            buf.extend_from_slice(agent);
+            Ok(Bytes::from(buf))
+        }
+        ReticulumFrame::AgentInfoResponse { request_id, info } => {
+            let total = 1 + 4 + 1 + info.as_ref().map_or(0, |i| i.len());
+            if total > max_frame_bytes {
+                return Err(K2Error::other(format!(
+                    "Reticulum agent info response too large: {total} > {max_frame_bytes}"
+                )));
+            }
+            let mut buf = Vec::with_capacity(total);
+            buf.push(TAG_AGENT_INFO_RESPONSE);
+            buf.extend_from_slice(&request_id.to_be_bytes());
+            match info {
+                Some(info) => {
+                    buf.push(AGENT_INFO_FOUND);
+                    buf.extend_from_slice(info);
+                }
+                None => buf.push(AGENT_INFO_NOT_FOUND),
+            }
+            Ok(Bytes::from(buf))
         }
     }
 }
@@ -208,6 +289,39 @@ pub(crate) fn decode_frame(data: &[u8]) -> K2Result<ReticulumFrame> {
                 fragment_count,
                 payload: Bytes::copy_from_slice(&data[CHUNKED_HEADER_SIZE..]),
             })
+        }
+        TAG_AGENT_INFO_REQUEST => {
+            if data.len() < 1 + 4 + 1 {
+                return Err(K2Error::other(
+                    "Reticulum agent info request too short",
+                ));
+            }
+            Ok(ReticulumFrame::AgentInfoRequest {
+                request_id: u32::from_be_bytes(data[1..5].try_into().unwrap()),
+                agent: Bytes::copy_from_slice(&data[5..]),
+            })
+        }
+        TAG_AGENT_INFO_RESPONSE => {
+            if data.len() < 1 + 4 + 1 {
+                return Err(K2Error::other(
+                    "Reticulum agent info response too short",
+                ));
+            }
+            let request_id = u32::from_be_bytes(data[1..5].try_into().unwrap());
+            let info = match data[5] {
+                AGENT_INFO_FOUND if data.len() > 6 => {
+                    Some(Bytes::copy_from_slice(&data[6..]))
+                }
+                AGENT_INFO_NOT_FOUND if data.len() == 6 => None,
+                status => {
+                    return Err(K2Error::other(format!(
+                        "Reticulum agent info response with bad status {status} \
+                         or length {}",
+                        data.len()
+                    )));
+                }
+            };
+            Ok(ReticulumFrame::AgentInfoResponse { request_id, info })
         }
         _ => Err(K2Error::other(format!(
             "Unknown Reticulum frame tag: 0x{tag:02x}"
@@ -351,6 +465,58 @@ mod tests {
         // index > count is also invalid.
         let encoded = encode_chunked_fragment(1, 9, 5, b"x");
         assert!(decode_frame(&encoded).is_err());
+    }
+
+    #[test]
+    fn round_trip_agent_info_request() {
+        let frame = ReticulumFrame::AgentInfoRequest {
+            request_id: 0x0a0b_0c0d,
+            agent: Bytes::from(vec![7u8; 32]),
+        };
+        let encoded = encode_frame(&frame, 1024).unwrap();
+        assert_eq!(encoded[0], TAG_AGENT_INFO_REQUEST);
+        assert_eq!(&encoded[1..5], &[0x0a, 0x0b, 0x0c, 0x0d]);
+        assert_eq!(decode_frame(&encoded).unwrap(), frame);
+    }
+
+    #[test]
+    fn agent_info_request_needs_an_agent() {
+        let frame = ReticulumFrame::AgentInfoRequest {
+            request_id: 1,
+            agent: Bytes::new(),
+        };
+        assert!(encode_frame(&frame, 1024).is_err());
+        assert!(decode_frame(&[TAG_AGENT_INFO_REQUEST, 0, 0, 0, 1]).is_err());
+    }
+
+    #[test]
+    fn round_trip_agent_info_response() {
+        for info in [None, Some(Bytes::from_static(b"wire bytes"))] {
+            let frame = ReticulumFrame::AgentInfoResponse {
+                request_id: 9,
+                info,
+            };
+            let encoded = encode_frame(&frame, 1024).unwrap();
+            assert_eq!(decode_frame(&encoded).unwrap(), frame);
+        }
+    }
+
+    #[test]
+    fn agent_info_response_rejects_bad_status_or_length() {
+        let head = [TAG_AGENT_INFO_RESPONSE, 0, 0, 0, 9];
+        // Found, but no info.
+        assert!(
+            decode_frame(&[&head[..], &[AGENT_INFO_FOUND]].concat()).is_err()
+        );
+        // Not found, with trailing bytes.
+        assert!(
+            decode_frame(&[&head[..], &[AGENT_INFO_NOT_FOUND, 1]].concat())
+                .is_err()
+        );
+        // Unknown status.
+        assert!(decode_frame(&[&head[..], &[7, 1]].concat()).is_err());
+        // No status.
+        assert!(decode_frame(&head).is_err());
     }
 
     #[test]

@@ -5,12 +5,15 @@
 //! Both `ReticulumTransportFactory` and `ReticulumBootstrapFactory`
 //! hold an `Arc<ReticulumNode>`.
 
+use crate::agent_fetch::LocalAgentInfos;
 use crate::announce::{self, IdentityCache};
 use crate::config::ReticulumTransportConfig;
 use crate::destination::{DynDestination, DynEndpoint};
 use crate::types::{AddressHash, DestinationName, Identity, PrivateIdentity};
 use bytes::Bytes;
-use kitsune2_api::{DynPeerStore, DynVerifier, K2Error, K2Result, SpaceId};
+use kitsune2_api::{
+    AgentId, DynPeerStore, DynVerifier, K2Error, K2Result, SpaceId,
+};
 use rand_core::OsRng;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -51,6 +54,10 @@ pub struct ReticulumNode {
     /// Per-space local agent info to include in outbound announces
     /// (canonical-JSON-encoded `AgentInfoSigned` bytes).
     my_agent_infos: RwLock<HashMap<SpaceId, Bytes>>,
+    /// Full wire bytes of every local agent info put, by space and
+    /// agent. Served to peers that fetch an info whose announce
+    /// carried only a stub.
+    local_agent_infos: LocalAgentInfos,
     /// Per-space binding registered by each `ReticulumBootstrap`
     /// instance — where discovered peers get inserted, and the
     /// `Verifier` used to decode announce app_data.
@@ -85,6 +92,7 @@ impl ReticulumNode {
             peer_discovered_tx: tx,
             peer_discovered_rx: tokio::sync::Mutex::new(Some(rx)),
             my_agent_infos: RwLock::new(HashMap::new()),
+            local_agent_infos: Arc::new(RwLock::new(HashMap::new())),
             peer_space_bindings: RwLock::new(HashMap::new()),
         })
     }
@@ -227,6 +235,29 @@ impl ReticulumNode {
             .cloned()
     }
 
+    /// Store the full wire bytes of a local agent info, to serve to
+    /// peers that fetch it.
+    ///
+    /// Called by `ReticulumBootstrap::put`.
+    pub(crate) fn set_local_agent_info(
+        &self,
+        space_id: SpaceId,
+        agent: AgentId,
+        bytes: Bytes,
+    ) {
+        self.local_agent_infos
+            .write()
+            .expect("poison")
+            .entry(space_id)
+            .or_default()
+            .insert(agent, bytes);
+    }
+
+    /// The local agent infos served to fetching peers (shared).
+    pub(crate) fn local_agent_infos(&self) -> &LocalAgentInfos {
+        &self.local_agent_infos
+    }
+
     /// Register a `ReticulumBootstrap` instance's binding for a space.
     /// Called when the bootstrap factory creates a new instance.
     pub(crate) fn bind_space(&self, space_id: SpaceId, binding: PeerBinding) {
@@ -253,6 +284,10 @@ impl ReticulumNode {
         self.my_agent_infos
             .write()
             .expect("poisoned")
+            .remove(space_id);
+        self.local_agent_infos
+            .write()
+            .expect("poison")
             .remove(space_id);
         self.peer_space_bindings
             .write()

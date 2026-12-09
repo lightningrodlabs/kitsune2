@@ -16,11 +16,16 @@
 //!   and dispatched: `Preflight` frames are validated via
 //!   `TxImpHnd::peer_connect` and flip the per-peer preflight state to
 //!   `Ready`; `Data` frames are handed to `TxImpHnd::recv_data` — but
-//!   only once preflight is ready.
+//!   only once preflight is ready. Agent info request and response
+//!   frames ([`crate::agent_fetch`]) are handled here too, without the
+//!   preflight gate.
 //!
 //! All of this is driven through the `Endpoint` trait, so unit tests
 //! can exercise the full flow against the in-memory fake.
 
+use crate::agent_fetch::{
+    LocalAgentInfos, PendingAgentInfoRequests, serve_agent_info_request,
+};
 use crate::chunking::{
     IngestResult, RecvChunkStates, SendChunkStates,
     drop_link as drop_chunk_link, fragment_data, get_or_init_send_state,
@@ -28,11 +33,12 @@ use crate::chunking::{
 };
 use crate::destination::{DynEndpoint, DynLink, LinkId, LinkStatus};
 use crate::frame::{ReticulumFrame, decode_frame, encode_frame};
+use crate::node::ReticulumNode;
 use crate::peer_state::{LinkRemoval, PeerState};
 use crate::types::AddressHash;
-use crate::url::identity_hash_to_url;
+use crate::url::{identity_hash_to_url, url_to_identity_hash};
 use bytes::Bytes;
-use kitsune2_api::{SpaceId, TxImpHnd, Url};
+use kitsune2_api::{K2Error, K2Result, SpaceId, Timestamp, TxImpHnd, Url};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -88,6 +94,11 @@ pub(crate) struct RouterState {
     /// Receive-side chunker state (at most one in-flight reassembly
     /// per link).
     pub recv_chunk_states: RecvChunkStates,
+    /// Our own agent infos, served to peers that fetch them. The
+    /// transport shares the node's map here; empty by default.
+    pub local_agent_infos: LocalAgentInfos,
+    /// Our agent info fetches waiting for a response.
+    pub agent_info_requests: PendingAgentInfoRequests,
 }
 
 impl RouterState {
@@ -107,6 +118,8 @@ impl RouterState {
             ),
             send_chunk_states: Arc::new(RwLock::new(HashMap::new())),
             recv_chunk_states: Arc::new(RwLock::new(HashMap::new())),
+            local_agent_infos: Arc::new(RwLock::new(HashMap::new())),
+            agent_info_requests: PendingAgentInfoRequests::default(),
         }
     }
 
@@ -264,6 +277,120 @@ async fn route_new_link(
             warn!(?e, ?peer_url, "inbound start_preflight failed");
         }
     }
+}
+
+/// Get the link to `remote_url` for `space_id`, opening it if there is
+/// none yet. A new link is registered, waited on until `Active`, and,
+/// if it is the peer's first, starts the preflight exchange. Does not
+/// wait for the exchange to finish.
+///
+/// Shared by `TxImp::send` / `TxImp::dial` (which then wait for
+/// preflight) and the agent info fetch (which does not need it).
+pub(crate) async fn ensure_link(
+    node: &ReticulumNode,
+    handler: &Arc<TxImpHnd>,
+    state: &RouterState,
+    remote_url: &Url,
+    space_id: &SpaceId,
+) -> K2Result<(DynLink, Arc<PeerState>)> {
+    // Resolve the remote identity from our announce cache.
+    let identity_hash = url_to_identity_hash(remote_url)?;
+    let peer_identity = match node.get_peer_identity(&identity_hash) {
+        Some(id) => id,
+        None => {
+            // Peer not yet discovered via announce. Mark unresponsive
+            // so kitsune2 doesn't keep retrying on the same URL.
+            let _ = handler
+                .set_unresponsive(remote_url.clone(), Timestamp::now())
+                .await;
+            return Err(K2Error::other(format!(
+                "No known identity for peer {remote_url}"
+            )));
+        }
+    };
+
+    // Get (or create) an outbound link for this (peer, space).
+    let (peer_state, created_new) = {
+        let mut states = state.peer_states.write().expect("poisoned");
+        let exists = states.contains_key(remote_url);
+        let entry = states
+            .entry(remote_url.clone())
+            .or_insert_with(PeerState::new)
+            .clone();
+        (entry, !exists)
+    };
+    if created_new {
+        info!(%remote_url, "[pf] PeerState created (outbound)");
+    }
+
+    if let Some(link) = peer_state.get_link(space_id) {
+        return Ok((link, peer_state));
+    }
+
+    // Open a new link to this peer's per-space destination.
+    let space_hash = crate::hex_encode_space(space_id);
+    let link = node
+        .endpoint()
+        .link_to(peer_identity, "kitsune2".to_string(), space_hash)
+        .await?;
+
+    // `get_link` was empty just now, but a concurrent inbound link may
+    // have filled the slot since.
+    let insert = peer_state.insert_link(space_id.clone(), link.clone());
+    let first_link = insert.first_link;
+    let link_count = peer_state.link_count();
+    if let Some(replaced) = insert.replaced {
+        debug!(
+            %remote_url,
+            ?space_id,
+            ?replaced,
+            link_id = ?link.id(),
+            "outbound link replaces the peer's link for this space"
+        );
+    }
+    info!(
+        %remote_url,
+        ?space_id,
+        link_id = ?link.id(),
+        first_link,
+        link_count,
+        "[pf] outbound link registered"
+    );
+    state.link_registry.write().expect("poisoned").insert(
+        link.id(),
+        RegisteredLink {
+            peer_url: remote_url.clone(),
+            space_id: space_id.clone(),
+            link: link.clone(),
+        },
+    );
+
+    // rns returns the link object immediately, but the link is still
+    // in `Pending` / `Handshake` state until the proof round-trip
+    // completes. Sending resource packets before then races the rns
+    // resource manager: the local send may report success but the
+    // remote drops fragments because its link mirror isn't yet Active.
+    // Block on a status poll up to `connect_timeout_s` here so both
+    // preflight and data go out on a live link.
+    wait_for_link_active(
+        &link,
+        std::time::Duration::from_secs(state.connect_timeout_s as u64),
+    )
+    .await?;
+
+    if first_link {
+        start_preflight(
+            remote_url,
+            node.local_identity_hash(),
+            &link,
+            &peer_state,
+            handler,
+            node.endpoint(),
+            state,
+        )
+        .await?;
+    }
+    Ok((link, peer_state))
 }
 
 /// Kick off the outbound preflight exchange for a peer on the given link.
@@ -461,14 +588,19 @@ pub(crate) async fn send_over_link(
 /// Spawn the resource-data router. Consumes `(LinkId, Bytes)` events,
 /// decodes `ReticulumFrame` and dispatches to `TxImpHnd`. Requires an
 /// already-subscribed receiver.
+///
+/// `endpoint` sends the responses to agent info requests.
 pub(crate) fn spawn_data_router(
     mut rx: tokio::sync::mpsc::Receiver<(LinkId, Bytes)>,
     state: RouterState,
     handler: Arc<TxImpHnd>,
+    endpoint: DynEndpoint,
 ) -> AbortHandle {
     tokio::spawn(async move {
         while let Some((link_id, data)) = rx.recv().await {
-            if let Err(e) = route_data(&link_id, data, &state, &handler).await {
+            if let Err(e) =
+                route_data(&link_id, data, &state, &handler, &endpoint).await
+            {
                 warn!(?e, ?link_id, "data router: dispatch failed");
             }
         }
@@ -482,6 +614,7 @@ async fn route_data(
     data: Bytes,
     state: &RouterState,
     handler: &Arc<TxImpHnd>,
+    endpoint: &DynEndpoint,
 ) -> kitsune2_api::K2Result<()> {
     // Resource transfers can complete before the links router has
     // observed the matching `LinkEvent::Activated` and registered the
@@ -615,6 +748,27 @@ async fn route_data(
                 }
             }
         }
+        // Agent infos are public: any registered (so identified) link
+        // may fetch them, before or after preflight.
+        ReticulumFrame::AgentInfoRequest { request_id, agent } => {
+            serve_agent_info_request(
+                &entry, request_id, agent, state, endpoint,
+            )
+            .await?;
+        }
+        ReticulumFrame::AgentInfoResponse { request_id, info } => {
+            if !state
+                .agent_info_requests
+                .complete(link_id, request_id, info)
+            {
+                debug!(
+                    ?peer_url,
+                    ?link_id,
+                    request_id,
+                    "agent info response matches no request on this link -- dropping"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -717,6 +871,7 @@ pub(crate) async fn remove_link(
         &state.recv_chunk_states,
         link_id,
     );
+    state.agent_info_requests.drop_link(link_id);
 
     let entry = state
         .link_registry
