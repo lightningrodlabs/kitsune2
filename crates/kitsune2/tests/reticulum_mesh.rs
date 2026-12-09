@@ -84,18 +84,11 @@ fn transport_config(
 }
 
 /// Turn on Reticulum transport mode: the stack forwards packets and
-/// announces for other nodes.
-#[cfg(feature = "transport-reticulum-beechat")]
+/// announces for other nodes. Each backend reads only its own field.
 fn enable_relay(config: &mut ReticulumTransportConfig) {
     config.beechat.retransmit = Some(true);
+    config.lxmf.transport_enabled = Some(true);
 }
-
-/// The LXMF-rs backend has no `ReticulumTransportConfig` field for
-/// transport mode (`rns_transport::TransportConfig::set_transport_enabled`),
-/// so a relay cannot be configured and `three_node_line_gossip_lxmf`
-/// is ignored.
-#[cfg(not(feature = "transport-reticulum-beechat"))]
-fn enable_relay(_config: &mut ReticulumTransportConfig) {}
 
 /// Build a Kitsune instance whose transport node comes from `config`.
 async fn make_kitsune_node(config: ReticulumTransportConfig) -> DynKitsune {
@@ -266,7 +259,6 @@ async fn three_node_multicast_gossip_beechat() {
     not(feature = "transport-reticulum-beechat")
 ))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "ReticulumTransportConfig has no field to enable LXMF-rs transport mode, so B cannot relay"]
 async fn three_node_line_gossip_lxmf() {
     three_node_line_gossip().await;
 }
