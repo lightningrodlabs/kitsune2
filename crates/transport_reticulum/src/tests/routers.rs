@@ -1135,3 +1135,222 @@ async fn dial_completes_preflight_without_data() {
     check_a_sent_only_preflight();
     assert_eq!(rec_b.recvd.lock().expect("poison").len(), 1);
 }
+
+/// Always-accept verifier for peer store bindings in dial tests.
+#[derive(Debug)]
+struct YesVerifier;
+
+impl kitsune2_api::Verifier for YesVerifier {
+    fn verify(
+        &self,
+        _agent_info: &kitsune2_api::AgentInfo,
+        _message: &[u8],
+        _signature: &[u8],
+    ) -> bool {
+        true
+    }
+}
+
+/// Peer store whose `get_by_url` reports one agent at any URL, so the
+/// space looks like it knows every peer.
+#[derive(Debug)]
+struct KnowsEveryonePeerStore {
+    agent: Arc<kitsune2_api::AgentInfoSigned>,
+}
+
+impl KnowsEveryonePeerStore {
+    async fn create(space_id: SpaceId) -> kitsune2_api::DynPeerStore {
+        #[derive(Debug)]
+        struct YesSigner;
+        impl kitsune2_api::Signer for YesSigner {
+            fn sign<'a, 'b: 'a, 'c: 'a>(
+                &'a self,
+                _agent_info: &kitsune2_api::AgentInfo,
+                _message: &'c [u8],
+            ) -> BoxFut<'a, K2Result<Bytes>> {
+                Box::pin(async move { Ok(Bytes::from_static(b"sig")) })
+            }
+        }
+        let info = kitsune2_api::AgentInfo {
+            agent: AgentId::from(Bytes::from(vec![0xb0; 32])),
+            space: space_id,
+            created_at: Timestamp::now(),
+            expires_at: Timestamp::now() + Duration::from_secs(3600),
+            is_tombstone: false,
+            url: None,
+            storage_arc: kitsune2_api::DhtArc::FULL,
+        };
+        let agent = kitsune2_api::AgentInfoSigned::sign(&YesSigner, info)
+            .await
+            .unwrap();
+        Arc::new(Self { agent })
+    }
+}
+
+impl kitsune2_api::PeerStore for KnowsEveryonePeerStore {
+    fn insert(
+        &self,
+        _agent_list: Vec<Arc<kitsune2_api::AgentInfoSigned>>,
+    ) -> BoxFut<'_, K2Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn remove(&self, _agent_id: AgentId) -> BoxFut<'_, K2Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn get(
+        &self,
+        _agent: AgentId,
+    ) -> BoxFut<'_, K2Result<Option<Arc<kitsune2_api::AgentInfoSigned>>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn get_all(
+        &self,
+    ) -> BoxFut<'_, K2Result<Vec<Arc<kitsune2_api::AgentInfoSigned>>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn get_by_overlapping_storage_arc(
+        &self,
+        _arc: kitsune2_api::DhtArc,
+    ) -> BoxFut<'_, K2Result<Vec<Arc<kitsune2_api::AgentInfoSigned>>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn get_near_location(
+        &self,
+        _loc: u32,
+        _limit: usize,
+    ) -> BoxFut<'_, K2Result<Vec<Arc<kitsune2_api::AgentInfoSigned>>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn get_by_url(
+        &self,
+        _peer_url: Url,
+    ) -> BoxFut<'_, K2Result<Vec<Arc<kitsune2_api::AgentInfoSigned>>>> {
+        let agent = self.agent.clone();
+        Box::pin(async move { Ok(vec![agent]) })
+    }
+}
+
+fn space_hex(space_id: &SpaceId) -> String {
+    space_id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_in_space_opens_link_in_that_space() {
+    let ep_a = FakeEndpoint::new();
+    let ep_b = FakeEndpoint::new();
+    let a_hash = AddressHash::new([0xa1; 16]);
+    let b_identity = crate::test_utils::fake_identity();
+    let b_hash = b_identity.address_hash;
+
+    let node_a = crate::node::ReticulumNode::new(ep_a.clone(), a_hash);
+    let node_b = crate::node::ReticulumNode::new(ep_b.clone(), b_hash);
+    let (rec_a, _) = mk_handler();
+    let (rec_b, _) = mk_handler();
+    let tx_a =
+        crate::create_reticulum_transport(fast_config(), rec_a, node_a.clone())
+            .await
+            .unwrap();
+    let tx_b = crate::create_reticulum_transport(fast_config(), rec_b, node_b)
+        .await
+        .unwrap();
+    FakeEndpoint::pair(&ep_a, a_hash, &ep_b, b_hash);
+
+    // Both nodes join two spaces, and A's peer stores know B in both.
+    let alpha = space("alpha");
+    let beta = space("beta");
+    for s in [&alpha, &beta] {
+        tx_a.register_space_handler(
+            s.clone(),
+            Arc::new(RecordingSpaceHandler::default()),
+        );
+        tx_b.register_space_handler(
+            s.clone(),
+            Arc::new(RecordingSpaceHandler::default()),
+        );
+        node_a.bind_space(
+            s.clone(),
+            crate::node::PeerBinding {
+                peer_store: KnowsEveryonePeerStore::create(s.clone()).await,
+                verifier: Arc::new(YesVerifier),
+            },
+        );
+    }
+    wait_until("all space destinations", || {
+        ep_a.destinations_added.lock().expect("poison").len() == 2
+            && ep_b.destinations_added.lock().expect("poison").len() == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    ep_a.inject_announce(crate::test_utils::fake_announce(
+        crate::types::DestinationName::new("kitsune2", "beta"),
+        b_identity,
+    ));
+    wait_until("B's identity in A's cache", || {
+        node_a.get_peer_identity(&b_hash).is_some()
+    })
+    .await;
+
+    let b_url = identity_hash_to_url(&b_hash).unwrap();
+    let outcome = tx_a.dial(beta.clone(), b_url).await.unwrap();
+    assert_eq!(outcome, kitsune2_api::DialOutcome::Connected);
+
+    let targets = ep_a.link_targets.lock().expect("poison").clone();
+    assert_eq!(
+        targets,
+        vec![("kitsune2".to_string(), space_hex(&beta))],
+        "the dial should open one link, in the dialled space"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dial_in_space_right_after_register_space_succeeds() {
+    let ep_a = FakeEndpoint::new();
+    let ep_b = FakeEndpoint::new();
+    let a_hash = AddressHash::new([0xa1; 16]);
+    let b_identity = crate::test_utils::fake_identity();
+    let b_hash = b_identity.address_hash;
+
+    let node_a = crate::node::ReticulumNode::new(ep_a.clone(), a_hash);
+    let node_b = crate::node::ReticulumNode::new(ep_b.clone(), b_hash);
+    let (rec_a, _) = mk_handler();
+    let (rec_b, _) = mk_handler();
+    let tx_a =
+        crate::create_reticulum_transport(fast_config(), rec_a, node_a.clone())
+            .await
+            .unwrap();
+    let tx_b = crate::create_reticulum_transport(fast_config(), rec_b, node_b)
+        .await
+        .unwrap();
+    FakeEndpoint::pair(&ep_a, a_hash, &ep_b, b_hash);
+
+    // B is fully set up, and A already knows B's identity.
+    let alpha = space("alpha");
+    tx_b.register_space_handler(
+        alpha.clone(),
+        Arc::new(RecordingSpaceHandler::default()),
+    );
+    wait_until("B's space destination", || {
+        ep_b.destinations_added.lock().expect("poison").len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    ep_a.inject_announce(crate::test_utils::fake_announce(
+        crate::types::DestinationName::new("kitsune2", "alpha"),
+        b_identity,
+    ));
+    wait_until("B's identity in A's cache", || {
+        node_a.get_peer_identity(&b_hash).is_some()
+    })
+    .await;
+
+    // A registers the space and dials at once, before the task the
+    // register hook spawned has had a chance to run.
+    tx_a.register_space_handler(
+        alpha.clone(),
+        Arc::new(RecordingSpaceHandler::default()),
+    );
+    let b_url = identity_hash_to_url(&b_hash).unwrap();
+    let outcome = tx_a.dial(alpha.clone(), b_url).await.unwrap();
+    assert_eq!(outcome, kitsune2_api::DialOutcome::Connected);
+}

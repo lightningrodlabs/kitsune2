@@ -491,10 +491,46 @@ impl ReticulumTransport {
         Ok(link)
     }
 
+    /// Wait until `space_id`'s destination is registered with the
+    /// routers, for at most the connect timeout.
+    ///
+    /// [`TxImp::register_space`] creates the destination in a spawned
+    /// task, so a dial that follows the registration closely can get
+    /// here first.
+    async fn wait_for_space_registered(
+        &self,
+        space_id: &SpaceId,
+    ) -> K2Result<()> {
+        let timeout = std::time::Duration::from_secs(
+            self.config.connect_timeout_s as u64,
+        );
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let registered = self
+                .router_state
+                .dest_hash_to_space
+                .read()
+                .expect("poison")
+                .values()
+                .any(|s| s == space_id);
+            if registered {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(K2Error::other(format!(
+                    "space {space_id} is not registered with the Reticulum \
+                     transport (waited {timeout:?})"
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     /// Pick the space to open a link in when dialling `peer`.
     ///
     /// Reticulum links run to a per-space destination, but
-    /// [`TxImp::dial`] is not told the space. Prefer a joined space
+    /// [`TxImp::dial`] is not told the space. Callers that know it go
+    /// through [`TxImp::dial_in_space`] instead. Prefer a joined space
     /// whose peer store has an agent at `peer`, since the peer is known
     /// to listen on that space's destination. Without that evidence,
     /// fall back to the only joined space, if there is just one.
@@ -632,6 +668,17 @@ impl TxImp for ReticulumTransport {
             }
 
             let space_id = self.dial_space(&peer).await?;
+            self.ensure_ready_link(&peer, &space_id).await.map(|_| ())
+        })
+    }
+
+    fn dial_in_space(
+        &self,
+        space_id: SpaceId,
+        peer: Url,
+    ) -> BoxFut<'_, K2Result<()>> {
+        Box::pin(async move {
+            self.wait_for_space_registered(&space_id).await?;
             self.ensure_ready_link(&peer, &space_id).await.map(|_| ())
         })
     }

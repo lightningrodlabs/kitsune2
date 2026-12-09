@@ -53,6 +53,8 @@ pub(crate) struct FakeEndpoint {
     pub(crate) resource_sends: ResourceSends,
     /// Every `link_to` call's returned link (for inspection).
     pub(crate) links_issued: Arc<Mutex<Vec<Arc<FakeLink>>>>,
+    /// Every `link_to` call's `(app_name, aspect)`, in call order.
+    pub(crate) link_targets: Arc<Mutex<Vec<(String, String)>>>,
     /// Whether [`Endpoint::supports_resource_transfer`] returns true.
     /// Off by default (matches Beechat-shape backends); flipped on by
     /// [`FakeEndpoint::with_resource_transfer`] to model LXMF-shape.
@@ -81,6 +83,7 @@ impl FakeEndpoint {
             destinations_added: Arc::new(Mutex::new(Vec::new())),
             resource_sends: Arc::new(Mutex::new(Vec::new())),
             links_issued: Arc::new(Mutex::new(Vec::new())),
+            link_targets: Arc::new(Mutex::new(Vec::new())),
             supports_resource_transfer: std::sync::atomic::AtomicBool::new(
                 false,
             ),
@@ -187,6 +190,10 @@ impl Endpoint for FakeEndpoint {
         app_name: String,
         aspect: String,
     ) -> BoxFut<'_, K2Result<DynLink>> {
+        self.link_targets
+            .lock()
+            .expect("poison")
+            .push((app_name.clone(), aspect.clone()));
         let paired =
             self.pairing.lock().expect("poison").as_ref().and_then(|p| {
                 if p.remote_identity != identity.address_hash {
