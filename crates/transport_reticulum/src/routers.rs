@@ -24,7 +24,8 @@
 //! can exercise the full flow against the in-memory fake.
 
 use crate::agent_fetch::{
-    LocalAgentInfos, PendingAgentInfoRequests, serve_agent_info_request,
+    LocalAgentInfos, MAX_AGENT_INFO_RESPONSE_FRAME_BYTES,
+    PendingAgentInfoRequests, serve_agent_info_request,
 };
 use crate::chunking::{
     IngestResult, RecvChunkStates, SendChunkStates,
@@ -688,6 +689,20 @@ async fn route_data(
     // state machine hint. The inner bytes are always an encoded K2Proto;
     // `TxImpHnd::recv_data` decodes it and routes Preflight / Notify /
     // Module / Disconnect internally.
+    // A valid agent info response is small. Drop a larger one before
+    // decoding copies it.
+    if data.first() == Some(&crate::frame::TAG_AGENT_INFO_RESPONSE)
+        && data.len() > MAX_AGENT_INFO_RESPONSE_FRAME_BYTES
+    {
+        debug!(
+            ?peer_url,
+            ?link_id,
+            len = data.len(),
+            cap = MAX_AGENT_INFO_RESPONSE_FRAME_BYTES,
+            "agent info response over the size cap -- dropping"
+        );
+        return Ok(());
+    }
     let frame = decode_frame(&data)?;
     match frame {
         ReticulumFrame::Preflight {

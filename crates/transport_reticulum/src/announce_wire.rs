@@ -70,6 +70,13 @@ use tracing::debug;
 /// from `PacketDataBuffer::write`.
 pub(crate) const MAX_ENCODED_BYTES: usize = 316;
 
+/// Largest inflated agent info [`decode_announce_wire`] accepts: the
+/// length prefix, the signature and the agent info JSON. A real
+/// Holochain agent info inflates to under 1 KiB. The cap stops a small
+/// DEFLATE stream (a fetched info can be up to `max_frame_bytes`) from
+/// inflating to gigabytes.
+pub(crate) const MAX_INFLATED_AGENT_INFO_BYTES: usize = 16 * 1024;
+
 /// First byte of a stub. Never the first byte of a DEFLATE stream.
 pub(crate) const STUB_MARKER: u8 = 0xFF;
 
@@ -227,10 +234,19 @@ pub(crate) fn decode_announce_wire(
     verifier: &DynVerifier,
     input: &[u8],
 ) -> K2Result<Arc<AgentInfoSigned>> {
-    let mut dec = DeflateDecoder::new(input);
+    // Read one byte past the cap, so an over-cap input is detected
+    // without inflating more of it.
     let mut raw = Vec::new();
-    dec.read_to_end(&mut raw)
+    DeflateDecoder::new(input)
+        .take(MAX_INFLATED_AGENT_INFO_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
         .map_err(|e| K2Error::other_src("announce wire: inflate", e))?;
+    if raw.len() > MAX_INFLATED_AGENT_INFO_BYTES {
+        return Err(K2Error::other(format!(
+            "announce wire: agent info inflates past \
+             {MAX_INFLATED_AGENT_INFO_BYTES} bytes"
+        )));
+    }
 
     if raw.len() < 2 {
         return Err(K2Error::other("announce wire: truncated (no sig len)"));
@@ -337,6 +353,47 @@ mod tests {
             wire.len(),
             MAX_ENCODED_BYTES,
         );
+    }
+
+    /// DEFLATE-compress `len` zero bytes.
+    fn deflate_zeros(len: usize) -> Vec<u8> {
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        let chunk = vec![0u8; 64 * 1024];
+        let mut left = len;
+        while left > 0 {
+            let n = left.min(chunk.len());
+            enc.write_all(&chunk[..n]).unwrap();
+            left -= n;
+        }
+        enc.finish().unwrap()
+    }
+
+    /// Under 128 KiB that inflate to 64 MiB are rejected at the cap instead
+    /// of being inflated in full.
+    #[test]
+    fn decode_rejects_deflate_bomb() {
+        let verifier: DynVerifier = Arc::new(YesVerifier);
+        let bomb = deflate_zeros(64 * 1024 * 1024);
+        assert!(bomb.len() < 128 * 1024, "bomb is {} bytes", bomb.len());
+        let err = decode_announce_wire(&verifier, &bomb)
+            .expect_err("a deflate bomb must be rejected");
+        assert!(
+            err.to_string().contains("inflates past"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// The cap is exact: an input that inflates to the cap passes the
+    /// size check, one byte more does not.
+    #[test]
+    fn decode_inflate_cap_is_exact() {
+        let verifier: DynVerifier = Arc::new(YesVerifier);
+        let at_cap = deflate_zeros(MAX_INFLATED_AGENT_INFO_BYTES);
+        let err = decode_announce_wire(&verifier, &at_cap).unwrap_err();
+        assert!(!err.to_string().contains("inflates past"), "{err}");
+        let over = deflate_zeros(MAX_INFLATED_AGENT_INFO_BYTES + 1);
+        let err = decode_announce_wire(&verifier, &over).unwrap_err();
+        assert!(err.to_string().contains("inflates past"), "{err}");
     }
 
     #[tokio::test(flavor = "current_thread")]

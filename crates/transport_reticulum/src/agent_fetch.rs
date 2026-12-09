@@ -38,6 +38,7 @@
 //! unidentified link cannot fetch anything. Agent infos are public, so
 //! any identified peer may fetch them.
 
+use crate::announce_wire::MAX_INFLATED_AGENT_INFO_BYTES;
 use crate::destination::{DynEndpoint, LinkId};
 use crate::frame::{ReticulumFrame, encode_frame};
 use crate::node::ReticulumNode;
@@ -56,6 +57,14 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tracing::debug;
+
+/// Largest `TAG_AGENT_INFO_RESPONSE` frame the data router accepts:
+/// the frame header (tag, request id, status) plus the compressed
+/// agent info, which for a valid info is at most
+/// [`MAX_INFLATED_AGENT_INFO_BYTES`] plus a few bytes of DEFLATE
+/// framing. Larger frames are dropped before they are decoded.
+pub(crate) const MAX_AGENT_INFO_RESPONSE_FRAME_BYTES: usize =
+    1 + 4 + 1 + MAX_INFLATED_AGENT_INFO_BYTES + 64;
 
 /// Most agent info fetches running at the same time.
 pub(crate) const MAX_CONCURRENT_FETCHES: usize = 4;

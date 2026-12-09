@@ -494,6 +494,75 @@ fn preflight_frame(
     .unwrap()
 }
 
+/// An agent info response frame over
+/// [`crate::agent_fetch::MAX_AGENT_INFO_RESPONSE_FRAME_BYTES`] is
+/// dropped: it does not complete the request it names. A response
+/// within the cap still does.
+#[tokio::test(flavor = "current_thread")]
+async fn data_router_drops_oversize_agent_info_response() {
+    use crate::agent_fetch::MAX_AGENT_INFO_RESPONSE_FRAME_BYTES;
+    let endpoint = FakeEndpoint::new();
+    let (_rec, hnd) = mk_handler();
+    let state = RouterState::new(4 * 1024 * 1024, 30, 30);
+    state.register_dest(AddressHash::new([0x77; 16]), space("alpha"));
+
+    let links_rx = endpoint.recv_links().await.unwrap();
+    let _hl = spawn_links_router(
+        links_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+        AddressHash::new([0u8; 16]),
+    );
+    let link = FakeLink::new(0x11, 0xbb, 0x77);
+    endpoint.inject_link(link.clone()).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let data_rx = endpoint.recv_resource_data().await.unwrap();
+    let _hd = spawn_data_router(
+        data_rx,
+        state.clone(),
+        hnd.clone(),
+        endpoint.clone(),
+    );
+
+    let (request_id, mut rx) = state.agent_info_requests.register(link.id());
+    let oversize = encode_frame(
+        &ReticulumFrame::AgentInfoResponse {
+            request_id,
+            info: Some(Bytes::from(vec![
+                0xab;
+                MAX_AGENT_INFO_RESPONSE_FRAME_BYTES
+            ])),
+        },
+        4 * 1024 * 1024,
+    )
+    .unwrap();
+    assert!(oversize.len() > MAX_AGENT_INFO_RESPONSE_FRAME_BYTES);
+    endpoint.inject_data(link.id(), oversize).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "an oversize response must not complete the request"
+    );
+    assert_eq!(state.agent_info_requests.len(), 1);
+
+    let small = Bytes::from_static(b"wire bytes");
+    let ok = encode_frame(
+        &ReticulumFrame::AgentInfoResponse {
+            request_id,
+            info: Some(small.clone()),
+        },
+        4 * 1024 * 1024,
+    )
+    .unwrap();
+    endpoint.inject_data(link.id(), ok).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(rx.try_recv().unwrap(), Some(small));
+}
+
 /// On a link with a proven peer identity, a Preflight frame that
 /// claims another peer's main identity is rejected: the link is closed
 /// and unregistered, and the claimed peer's PeerState is untouched.
