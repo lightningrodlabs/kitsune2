@@ -244,3 +244,48 @@ async fn drain_skips_empty_app_data() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(concrete_store.inserted.lock().unwrap().is_empty());
 }
+
+/// A full announce heard in one space whose agent info is for another
+/// space is dropped, as a fetched info for another space is.
+#[tokio::test(flavor = "current_thread")]
+async fn drain_drops_full_announce_for_another_space() {
+    let endpoint = FakeEndpoint::new();
+    let node = ReticulumNode::new(endpoint, AddressHash::new([0; 16]));
+    let concrete_store = Arc::new(FakePeerStore::default());
+    let store: DynPeerStore = concrete_store.clone();
+    let verifier: DynVerifier = Arc::new(YesVerifier);
+    let alpha = SpaceId::from(Bytes::from_static(b"alpha"));
+    let beta = SpaceId::from(Bytes::from_static(b"beta"));
+    let _bs =
+        ReticulumBootstrap::new(node.clone(), store, verifier, alpha.clone());
+    let drain_rx = node.take_peer_discovered_rx().await.unwrap();
+    let _hd = spawn_bootstrap_drain(drain_rx, node.clone(), None);
+    let identity =
+        *PrivateIdentity::new_from_rand(rand_core::OsRng).as_identity();
+
+    // Heard on alpha's destination, signed for beta.
+    let for_beta = mk_signed(3, beta).await;
+    node.peer_discovered_tx()
+        .send((
+            alpha.clone(),
+            identity,
+            crate::announce_wire::encode_announce_wire(&for_beta).unwrap(),
+        ))
+        .await
+        .unwrap();
+    // Heard on alpha's destination, signed for alpha.
+    let for_alpha = mk_signed(4, alpha.clone()).await;
+    node.peer_discovered_tx()
+        .send((
+            alpha,
+            identity,
+            crate::announce_wire::encode_announce_wire(&for_alpha).unwrap(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let inserted = concrete_store.inserted.lock().expect("poison");
+    assert_eq!(inserted.len(), 1, "only the alpha info should be inserted");
+    assert_eq!(inserted[0].agent, for_alpha.agent);
+}

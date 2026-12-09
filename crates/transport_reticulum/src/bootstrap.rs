@@ -184,7 +184,7 @@ pub(crate) fn spawn_bootstrap_drain(
             let signed = match decode_announce_wire(&binding.verifier, full) {
                 Ok(s) => s,
                 Err(e) => {
-                    warn!(
+                    debug!(
                         ?e,
                         ?space_id,
                         identity_hash = ?identity.address_hash,
@@ -193,6 +193,15 @@ pub(crate) fn spawn_bootstrap_drain(
                     continue;
                 }
             };
+            if signed.space != space_id {
+                info!(
+                    ?space_id,
+                    got_space = ?signed.space,
+                    identity_hash = ?identity.address_hash,
+                    "bootstrap drain: announced agent info is for another space -- dropping",
+                );
+                continue;
+            }
 
             insert_into_peer_store(&binding, signed, &space_id).await;
         }
