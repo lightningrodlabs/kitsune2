@@ -293,7 +293,24 @@ pub(crate) async fn ensure_link(
     remote_url: &Url,
     space_id: &SpaceId,
 ) -> K2Result<(DynLink, Arc<PeerState>)> {
-    // Resolve the remote identity from our announce cache.
+    // Reuse a link we already have, including one the peer opened to
+    // us. Its identity is proven by the link, so it does not need the
+    // peer's announce. The announce can arrive after the link: a relay
+    // forwards link traffic at once but rebroadcasts announces with a
+    // delay, so the responder of a fresh link may not know the peer yet.
+    let existing = state
+        .peer_states
+        .read()
+        .expect("poison")
+        .get(remote_url)
+        .cloned();
+    if let Some(peer_state) = existing
+        && let Some(link) = peer_state.get_link(space_id)
+    {
+        return Ok((link, peer_state));
+    }
+
+    // Opening a link needs the remote identity from our announce cache.
     let identity_hash = url_to_identity_hash(remote_url)?;
     let peer_identity = match node.get_peer_identity(&identity_hash) {
         Some(id) => id,

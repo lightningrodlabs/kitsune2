@@ -1433,6 +1433,88 @@ async fn closing_replaced_link_keeps_the_replacement() {
     assert_eq!(l1.sent.lock().expect("poison").len(), l1_sent);
 }
 
+/// A peer that linked to us can be sent to over its inbound link even
+/// before we have its identity from an announce.
+///
+/// The link proves the peer's identity, so no announce is needed to
+/// use it. Before the fix, `ensure_link` looked the identity up in the
+/// announce cache first and failed with "No known identity" (marking
+/// the peer unresponsive), so the responder of a single link could
+/// not answer a hello or gossip until the peer's announce arrived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_uses_inbound_link_before_peer_announce() {
+    let ep_b = FakeEndpoint::new();
+    let a_hash = AddressHash::new([0xa2; 16]);
+    let b_hash = AddressHash::new([0xb2; 16]);
+
+    let node_b = crate::node::ReticulumNode::new(ep_b.clone(), b_hash);
+    let (rec_b, _) = mk_handler();
+    let tx_b = crate::create_reticulum_transport(
+        fast_config(),
+        rec_b.clone(),
+        node_b.clone(),
+    )
+    .await
+    .unwrap();
+
+    let alpha = space("alpha");
+    tx_b.register_space_handler(
+        alpha.clone(),
+        Arc::new(RecordingSpaceHandler::default()),
+    );
+    wait_until("B's space destination", || {
+        ep_b.destinations_added.lock().expect("poison").len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // A links to B's alpha destination, proven as A. B never hears an
+    // announce from A.
+    let b_alpha_dest = {
+        use crate::destination::Destination;
+        crate::test_utils::harness::FakeDestination::new(
+            crate::types::DestinationName::new("kitsune2", &space_hex(&alpha)),
+        )
+        .address_hash()
+    };
+    let link = FakeLink::from_hashes(
+        AddressHash::new([0x32; 16]),
+        a_hash,
+        b_alpha_dest,
+    );
+    ep_b.inject_link(link.clone()).await;
+    ep_b.inject_data(link.id(), preflight_frame(a_hash, b"pf-from-a"))
+        .await;
+
+    let a_url = identity_hash_to_url(&a_hash).unwrap();
+    wait_until("B to see A's preflight", || {
+        !rec_b.recvd.lock().expect("poison").is_empty()
+    })
+    .await;
+    assert!(node_b.get_peer_identity(&a_hash).is_none());
+
+    tx_b.send_space_notify(a_url, alpha, Bytes::from_static(b"to-a"))
+        .await
+        .expect("send over the inbound link");
+
+    let sent = link.sent.lock().expect("poison").clone();
+    let data_frames = sent
+        .iter()
+        .filter(|f| {
+            matches!(
+                crate::frame::decode_frame(f).unwrap(),
+                ReticulumFrame::Data(_)
+            )
+        })
+        .count();
+    assert_eq!(data_frames, 1, "the notify should go over A's link");
+    assert_eq!(
+        ep_b.links_issued.lock().expect("poison").len(),
+        0,
+        "B should not open a link of its own"
+    );
+}
+
 /// Always-accept verifier for peer store bindings in dial tests.
 #[derive(Debug)]
 struct YesVerifier;

@@ -9,7 +9,8 @@
 //!   interface to B, and B has only a `TcpServer` interface with
 //!   Reticulum transport mode on. B runs Kitsune but joins no space, so
 //!   it holds no ops and cannot gossip. Ops created on A can only reach
-//!   C over a Reticulum link that B forwards.
+//!   C, and ops created on C can only reach A, over a Reticulum link
+//!   that B forwards. Only C opens a link, so A sends over C's.
 //! - `three_node_multicast_gossip_beechat`: three nodes with only a
 //!   `Udp` interface on one multicast group. Ignored by default: it
 //!   cannot be kept on loopback (see the test's doc comment).
@@ -93,11 +94,18 @@ fn enable_relay(config: &mut ReticulumTransportConfig) {
 
 /// Build a Kitsune instance whose transport node comes from `config`.
 async fn make_kitsune_node(config: ReticulumTransportConfig) -> DynKitsune {
+    make_kitsune_node_with_node(config).await.0
+}
+
+/// [`make_kitsune_node`], also returning the transport node.
+async fn make_kitsune_node_with_node(
+    config: ReticulumTransportConfig,
+) -> (DynKitsune, Arc<ReticulumNode>) {
     let node = ReticulumNode::from_config(config.clone())
         .await
         .expect("ReticulumNode::from_config");
 
-    let builder = reticulum_builder(node)
+    let builder = reticulum_builder(node.clone())
         .with_default_config()
         .expect("with_default_config");
     builder
@@ -126,11 +134,18 @@ async fn make_kitsune_node(config: ReticulumTransportConfig) -> DynKitsune {
         .register_handler(Arc::new(TestKitsuneHandler))
         .await
         .expect("register_handler");
-    kitsune
+    (kitsune, node)
 }
 
 async fn start_space(kitsune: &DynKitsune) -> DynSpace {
     let space = kitsune.space(TEST_SPACE_ID, None).await.unwrap();
+    join_agent(&space).await;
+    space
+}
+
+/// Join a new local agent with a full arc to `space` and wait until
+/// its agent info is in the space's peer store.
+async fn join_agent(space: &DynSpace) {
     let local_agent = Arc::new(Ed25519LocalAgent::default());
     local_agent.set_tgt_storage_arc_hint(DhtArc::FULL);
     space.local_agent_join(local_agent.clone()).await.unwrap();
@@ -141,8 +156,6 @@ async fn start_space(kitsune: &DynKitsune) -> DynSpace {
             break;
         }
     });
-
-    space
 }
 
 fn create_op_list(num_ops: u16) -> (Vec<IncomingOp>, Vec<OpId>) {
@@ -212,12 +225,34 @@ async fn three_node_line_gossip() {
         )
     };
     let kitsune_a = make_kitsune_node(client_config()).await;
-    let kitsune_c = make_kitsune_node(client_config()).await;
+    let (kitsune_c, node_c) =
+        make_kitsune_node_with_node(client_config()).await;
 
     let space_a = start_space(&kitsune_a).await;
-    let space_c = start_space(&kitsune_c).await;
+
+    // Make C dial A before A can know C, so the only link between them
+    // is C's and A is its responder. C learns A's identity from A's
+    // announce (B joins no space and announces nothing). Right after C
+    // joins, A and C get each other's agent infos handed over directly,
+    // which starts a hello exchange on both sides at once. B forwards
+    // C's link request at once but rebroadcasts C's first announce only
+    // about a second later, so A cannot open a link to C, and must
+    // answer C's hello, and later gossip and fetch, over C's inbound
+    // link before it has C's identity from an announce.
+    iter_check!(10_000, 100, {
+        if !node_c.identity_cache().read().expect("poison").is_empty() {
+            break;
+        }
+    });
+    let space_c = kitsune_c.space(TEST_SPACE_ID, None).await.unwrap();
+    join_agent(&space_c).await;
+    let a_infos = space_a.peer_store().get_all().await.unwrap();
+    let c_infos = space_c.peer_store().get_all().await.unwrap();
+    space_a.peer_store().insert(c_infos).await.unwrap();
+    space_c.peer_store().insert(a_infos).await.unwrap();
 
     assert_ops_reach(&space_a, &[("C", &space_c)]).await;
+    assert_ops_reach(&space_c, &[("A", &space_a)]).await;
 }
 
 #[cfg(feature = "transport-reticulum-beechat")]
