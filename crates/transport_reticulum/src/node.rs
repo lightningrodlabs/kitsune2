@@ -143,7 +143,7 @@ impl ReticulumNode {
     /// is managed externally — either to share it with other
     /// rns-stack tooling, or to wire a test harness (see the
     /// `tests/` integration tests).
-    #[cfg(feature = "backend-lxmf")]
+    #[cfg(all(feature = "backend-lxmf", not(feature = "backend-beechat")))]
     pub async fn from_rns_transport(
         transport: Arc<tokio::sync::Mutex<rns_transport::transport::Transport>>,
         identity: PrivateIdentity,

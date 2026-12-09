@@ -62,8 +62,8 @@ transport-reticulum = [
 ]
 
 # Use the reticulum transport with the Beechat backend instead of the
-# LXMF-rs default. Mutually exclusive with `transport-reticulum` (the
-# transport_reticulum crate's compile-time check enforces this).
+# LXMF-rs default. Takes precedence if `transport-reticulum` is also
+# enabled.
 transport-reticulum-beechat = [
   "dep:kitsune2_transport_reticulum",
   "kitsune2_transport_reticulum/backend-beechat",

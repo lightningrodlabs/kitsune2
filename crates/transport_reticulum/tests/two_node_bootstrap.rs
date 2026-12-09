@@ -10,7 +10,7 @@
 //! LXMF-rs backend only — the Beechat backend has a separate
 //! TCP-loopback-based functional test.
 
-#![cfg(feature = "backend-lxmf")]
+#![cfg(all(feature = "backend-lxmf", not(feature = "backend-beechat")))]
 
 use bytes::Bytes;
 use kitsune2_api::{

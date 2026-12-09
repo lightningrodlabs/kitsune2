@@ -33,7 +33,7 @@
 //! interface address) into the other side's rx-sender. No network, no
 //! TCP — just tokio mpsc.
 
-#![cfg(feature = "backend-lxmf")]
+#![cfg(all(feature = "backend-lxmf", not(feature = "backend-beechat")))]
 
 use rand_core::OsRng;
 use rns_transport::destination::DestinationName;

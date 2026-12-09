@@ -1,4 +1,4 @@
-#![cfg(feature = "backend-lxmf")]
+#![cfg(all(feature = "backend-lxmf", not(feature = "backend-beechat")))]
 
 //! Regression test for the "freshly-Active link" `send_resource` race.
 //!

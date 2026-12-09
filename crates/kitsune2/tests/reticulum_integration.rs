@@ -15,7 +15,10 @@
 //! There is no external bootstrap server — Reticulum's announce
 //! mechanism handles peer discovery.
 
-#![cfg(feature = "transport-reticulum")]
+#![cfg(all(
+    feature = "transport-reticulum",
+    not(feature = "transport-reticulum-beechat")
+))]
 
 use kitsune2::reticulum_builder;
 use kitsune2_api::{

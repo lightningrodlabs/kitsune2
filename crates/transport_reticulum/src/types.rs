@@ -9,11 +9,11 @@
 //! instead of reaching into either backend crate directly, so the
 //! backend choice is a single flip of a `#[cfg]` arm.
 
-#[cfg(feature = "backend-lxmf")]
+#[cfg(all(feature = "backend-lxmf", not(feature = "backend-beechat")))]
 pub(crate) use rns_transport::destination::DestinationName;
-#[cfg(feature = "backend-lxmf")]
+#[cfg(all(feature = "backend-lxmf", not(feature = "backend-beechat")))]
 pub(crate) use rns_transport::hash::AddressHash;
-#[cfg(feature = "backend-lxmf")]
+#[cfg(all(feature = "backend-lxmf", not(feature = "backend-beechat")))]
 pub(crate) use rns_transport::identity::{Identity, PrivateIdentity};
 
 #[cfg(feature = "backend-beechat")]

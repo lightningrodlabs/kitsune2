@@ -30,24 +30,20 @@
 //! mirroring the Iroh transport's endpoint abstraction. This allows unit
 //! tests to swap in fakes without a real Reticulum network.
 
-// Exactly one Reticulum backend must be enabled. The feature-propagation
-// chain mirrors `transport_tx5`'s backend selection: the consuming crate
-// flips a `backend-*` feature, which this crate re-exports to the right
-// upstream dependency. See `PLAN-beechat-backend.md` §1 for details.
-#[cfg(all(feature = "backend-lxmf", feature = "backend-beechat"))]
-compile_error!(
-    "Only one Reticulum backend may be enabled at a time \
-     (backend-lxmf and backend-beechat are mutually exclusive)"
-);
-
+// A Reticulum backend must be enabled. The consuming crate flips a
+// `backend-*` feature, which this crate maps to the right upstream
+// dependency. See `PLAN-beechat-backend.md` §1 for details.
+//
+// If both are enabled (e.g. `--all-features`, as the docs build uses),
+// backend-beechat wins and backend-lxmf is compiled in but unused.
 #[cfg(not(any(feature = "backend-lxmf", feature = "backend-beechat")))]
 compile_error!(
     "A Reticulum backend must be enabled: either backend-lxmf or backend-beechat"
 );
 
-#[cfg(feature = "backend-lxmf")]
+#[cfg(all(feature = "backend-lxmf", not(feature = "backend-beechat")))]
 mod backend_lxmf;
-#[cfg(feature = "backend-lxmf")]
+#[cfg(all(feature = "backend-lxmf", not(feature = "backend-beechat")))]
 use backend_lxmf as backend;
 
 #[cfg(feature = "backend-beechat")]

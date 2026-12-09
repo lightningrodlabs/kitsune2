@@ -29,7 +29,7 @@
 //! through an in-process interface loopback. The Beechat backend
 //! has a separate TCP-loopback test (`two_node_beechat.rs`).
 
-#![cfg(feature = "backend-lxmf")]
+#![cfg(all(feature = "backend-lxmf", not(feature = "backend-beechat")))]
 
 use bytes::Bytes;
 use kitsune2_api::{
