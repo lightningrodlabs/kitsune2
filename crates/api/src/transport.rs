@@ -622,6 +622,24 @@ pub trait TxImp: 'static + Send + Sync + std::fmt::Debug {
     /// before its first frame is what this must do, and then stop.
     fn dial(&self, peer: Url) -> BoxFut<'_, K2Result<()>>;
 
+    /// Like [`dial`](Self::dial), for a dial made on behalf of a space.
+    ///
+    /// [`DefaultTransport`] calls this from [`Transport::dial`], after it has
+    /// checked the peer's access in `space_id`. Transports whose
+    /// connections belong to a space, rather than to the peer as a whole,
+    /// override this to connect within `space_id`.
+    ///
+    /// The default implementation ignores the space and calls
+    /// [`dial`](Self::dial).
+    fn dial_in_space(
+        &self,
+        space_id: SpaceId,
+        peer: Url,
+    ) -> BoxFut<'_, K2Result<()>> {
+        drop(space_id);
+        self.dial(peer)
+    }
+
     /// Get the list of connected peers.
     fn get_connected_peers(&self) -> BoxFut<'_, K2Result<Vec<Url>>>;
 
@@ -1084,7 +1102,7 @@ impl Transport for DefaultTransport {
                     return Ok(DialOutcome::Blocked);
                 }
             }
-            self.imp.dial(peer_url).await?;
+            self.imp.dial_in_space(space_id, peer_url).await?;
             Ok(DialOutcome::Connected)
         })
     }
