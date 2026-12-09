@@ -1768,6 +1768,124 @@ async fn send_uses_inbound_link_before_peer_announce() {
     );
 }
 
+/// Space handler like [`RecordingSpaceHandler`] whose local agent can
+/// join later: until `has_agents` is set, `TxImpHnd::peer_connect`
+/// fails with `NoLocalAgentsDuringPreflight`.
+#[derive(Debug, Default)]
+struct JoinLaterSpaceHandler {
+    has_agents: std::sync::atomic::AtomicBool,
+    notifies: Mutex<Vec<(Url, Bytes)>>,
+}
+
+impl kitsune2_api::TxBaseHandler for JoinLaterSpaceHandler {}
+
+impl kitsune2_api::TxSpaceHandler for JoinLaterSpaceHandler {
+    fn recv_space_notify(
+        &self,
+        peer: Url,
+        _space_id: SpaceId,
+        data: Bytes,
+    ) -> K2Result<()> {
+        self.notifies.lock().expect("poison").push((peer, data));
+        Ok(())
+    }
+
+    fn is_any_agent_at_url_blocked(&self, _peer_url: &Url) -> K2Result<bool> {
+        Ok(false)
+    }
+
+    fn is_access_granted(&self, _peer_url: &Url) -> K2Result<bool> {
+        Ok(true)
+    }
+
+    fn has_local_agents(&self) -> BoxFut<'_, K2Result<bool>> {
+        let has = self.has_agents.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { Ok(has) })
+    }
+}
+
+/// B's first preflight to A fails because B has no local agent yet, so
+/// A's send times out waiting for it. Once B's agent joins, A's next
+/// send must succeed: the stuck link is dropped and the preflight runs
+/// again, instead of every later send timing out on the same link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_preflight_is_retried_after_local_agent_joins() {
+    let ep_a = FakeEndpoint::new();
+    let ep_b = FakeEndpoint::new();
+    let a_hash = AddressHash::new([0xa3; 16]);
+    let b_identity = crate::test_utils::fake_identity();
+    let b_hash = b_identity.address_hash;
+    let config = crate::ReticulumTransportConfig {
+        connect_timeout_s: 1,
+        ..Default::default()
+    };
+
+    let node_a = crate::node::ReticulumNode::new(ep_a.clone(), a_hash);
+    let node_b = crate::node::ReticulumNode::new(ep_b.clone(), b_hash);
+    let (rec_a, _) = mk_handler();
+    let (rec_b, _) = mk_handler();
+    let tx_a = crate::create_reticulum_transport(
+        config.clone(),
+        rec_a,
+        node_a.clone(),
+    )
+    .await
+    .unwrap();
+    let tx_b = crate::create_reticulum_transport(config, rec_b, node_b)
+        .await
+        .unwrap();
+    FakeEndpoint::pair(&ep_a, a_hash, &ep_b, b_hash);
+
+    let alpha = space("alpha");
+    tx_a.register_space_handler(
+        alpha.clone(),
+        Arc::new(RecordingSpaceHandler::default()),
+    );
+    let space_b = Arc::new(JoinLaterSpaceHandler::default());
+    tx_b.register_space_handler(alpha.clone(), space_b.clone());
+    wait_until("both space destinations", || {
+        ep_a.destinations_added.lock().expect("poison").len() == 1
+            && ep_b.destinations_added.lock().expect("poison").len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    ep_a.inject_announce(crate::test_utils::fake_announce(
+        crate::types::DestinationName::new("kitsune2", "alpha"),
+        b_identity,
+    ));
+    wait_until("B's identity in A's cache", || {
+        node_a.get_peer_identity(&b_hash).is_some()
+    })
+    .await;
+    let b_url = identity_hash_to_url(&b_hash).unwrap();
+
+    let first = tx_a
+        .send_space_notify(
+            b_url.clone(),
+            alpha.clone(),
+            Bytes::from_static(b"before-join"),
+        )
+        .await;
+    assert!(first.is_err(), "B cannot preflight before its agent joins");
+
+    space_b
+        .has_agents
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tx_a.send_space_notify(b_url, alpha, Bytes::from_static(b"after-join"))
+        .await
+        .expect("send after B's agent joined");
+    wait_until("B to get the notify", || {
+        space_b
+            .notifies
+            .lock()
+            .expect("poison")
+            .iter()
+            .any(|(_, d)| d.as_ref() == b"after-join")
+    })
+    .await;
+}
+
 /// Always-accept verifier for peer store bindings in dial tests.
 #[derive(Debug)]
 struct YesVerifier;

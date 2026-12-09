@@ -8,8 +8,8 @@
 //!   destination the peer linked to (via
 //!   `Link::local_destination_hash`), maps that to a `SpaceId`, inserts
 //!   the link into the right `PeerState` entry (creating one if
-//!   necessary), and on first-link-to-peer kicks off the outbound
-//!   preflight frame via [`start_preflight`]. Last-link-close triggers
+//!   necessary), and kicks off the outbound preflight frame via
+//!   [`start_preflight`] if ours has not gone out yet. Last-link-close triggers
 //!   `TxImpHnd::peer_disconnect`.
 //! - [`spawn_data_router`] consumes the endpoint's resource-data stream.
 //!   Each incoming `(LinkId, Bytes)` is decoded as a `ReticulumFrame`
@@ -254,40 +254,29 @@ async fn route_new_link(
         "[pf] inbound link registered"
     );
 
-    if first_link {
-        // First link to this peer: wait for the rns link proof
-        // round-trip to settle, then kick off preflight so the peer
-        // knows it can start sending to us.
-        let wait_timeout =
-            std::time::Duration::from_secs(state.connect_timeout_s as u64);
-        if let Err(e) = wait_for_link_active(link, wait_timeout).await {
-            warn!(
-                ?e,
-                ?peer_url,
-                "inbound link did not reach Active before timeout"
-            );
-            return;
-        }
-        if let Err(e) = start_preflight(
-            &peer_url,
-            local_main_identity,
-            link,
-            &peer_state,
-            handler,
-            endpoint,
-            state,
-        )
-        .await
-        {
-            warn!(?e, ?peer_url, "inbound start_preflight failed");
-        }
+    // Run the preflight if ours has not gone out yet: on the peer's
+    // first link, or because an earlier attempt failed (for example
+    // before a local agent joined).
+    if let Err(e) = ensure_preflight_sent(
+        &peer_url,
+        local_main_identity,
+        link,
+        &peer_state,
+        handler,
+        endpoint,
+        state,
+    )
+    .await
+    {
+        debug!(?e, %peer_url, "inbound preflight failed");
     }
 }
 
 /// Get the link to `remote_url` for `space_id`, opening it if there is
-/// none yet. A new link is registered, waited on until `Active`, and,
-/// if it is the peer's first, starts the preflight exchange. Does not
-/// wait for the exchange to finish.
+/// none yet. A new link is registered. While our preflight to the peer
+/// has not gone out, the link is waited on until `Active` and the
+/// preflight is sent (see [`ensure_preflight_sent`]). Does not wait for
+/// the exchange to finish.
 ///
 /// Shared by `TxImp::send` / `TxImp::dial` (which then wait for
 /// preflight) and the agent info fetch (which does not need it).
@@ -312,6 +301,16 @@ pub(crate) async fn ensure_link(
     if let Some(peer_state) = existing
         && let Some(link) = peer_state.get_link(space_id)
     {
+        ensure_preflight_sent(
+            remote_url,
+            node.local_identity_hash(),
+            &link,
+            &peer_state,
+            handler,
+            node.endpoint(),
+            state,
+        )
+        .await?;
         return Ok((link, peer_state));
     }
 
@@ -346,6 +345,16 @@ pub(crate) async fn ensure_link(
     }
 
     if let Some(link) = peer_state.get_link(space_id) {
+        ensure_preflight_sent(
+            remote_url,
+            node.local_identity_hash(),
+            &link,
+            &peer_state,
+            handler,
+            node.endpoint(),
+            state,
+        )
+        .await?;
         return Ok((link, peer_state));
     }
 
@@ -387,32 +396,72 @@ pub(crate) async fn ensure_link(
         },
     );
 
-    // rns returns the link object immediately, but the link is still
-    // in `Pending` / `Handshake` state until the proof round-trip
-    // completes. Sending resource packets before then races the rns
-    // resource manager: the local send may report success but the
-    // remote drops fragments because its link mirror isn't yet Active.
-    // Block on a status poll up to `connect_timeout_s` here so both
-    // preflight and data go out on a live link.
-    wait_for_link_active(
+    ensure_preflight_sent(
+        remote_url,
+        node.local_identity_hash(),
         &link,
-        std::time::Duration::from_secs(state.connect_timeout_s as u64),
+        &peer_state,
+        handler,
+        node.endpoint(),
+        state,
     )
     .await?;
-
-    if first_link {
-        start_preflight(
-            remote_url,
-            node.local_identity_hash(),
-            &link,
-            &peer_state,
-            handler,
-            node.endpoint(),
-            state,
-        )
-        .await?;
-    }
     Ok((link, peer_state))
+}
+
+/// Send our preflight to the peer over `link`, unless it went out
+/// already.
+///
+/// rns returns a link object at once, but the link stays `Pending` /
+/// `Handshake` until the proof round-trip completes. Sending before
+/// then races the remote: the local send may report success while the
+/// remote drops the packets because its end is not `Active` yet. So
+/// this first waits up to `connect_timeout_s` for the link to become
+/// `Active`. If it does not, the link is closed and removed, so the
+/// next attempt opens a fresh one.
+///
+/// Called for every link use while `local_sent` is false, so a
+/// preflight that failed (no local agent yet, a lost packet) is retried
+/// on the next send instead of leaving the peer stuck.
+async fn ensure_preflight_sent(
+    peer_url: &Url,
+    local_main_identity: AddressHash,
+    link: &DynLink,
+    peer_state: &Arc<PeerState>,
+    handler: &Arc<TxImpHnd>,
+    endpoint: &DynEndpoint,
+    state: &RouterState,
+) -> K2Result<()> {
+    if peer_state
+        .preflight_state
+        .lock()
+        .expect("poison")
+        .local_sent
+    {
+        return Ok(());
+    }
+    let timeout = Duration::from_secs(state.connect_timeout_s as u64);
+    if let Err(e) = wait_for_link_active(link, timeout).await {
+        debug!(?e, %peer_url, link_id = ?link.id(), "link did not become active -- closing");
+        close_and_remove_link(
+            link,
+            format!("link did not become active: {e}"),
+            state,
+            handler,
+        )
+        .await;
+        return Err(e);
+    }
+    start_preflight(
+        peer_url,
+        local_main_identity,
+        link,
+        peer_state,
+        handler,
+        endpoint,
+        state,
+    )
+    .await
 }
 
 /// Kick off the outbound preflight exchange for a peer on the given link.

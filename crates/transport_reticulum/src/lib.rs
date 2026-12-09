@@ -415,11 +415,24 @@ impl ReticulumTransport {
         // flip to Ready -- which happens when we receive the
         // remote's preflight back -- is a reasonable proxy that
         // says "the link is bidirectionally ready."
-        routers::wait_for_preflight_ready(
+        if let Err(e) = routers::wait_for_preflight_ready(
             &peer_state,
             std::time::Duration::from_secs(config.connect_timeout_s as u64),
         )
-        .await?;
+        .await
+        {
+            // Drop the link, so the next attempt opens a fresh one and
+            // runs the preflight again on both sides.
+            debug!(?e, %remote_url, "preflight did not complete -- closing link");
+            routers::close_and_remove_link(
+                &link,
+                format!("preflight did not complete: {e}"),
+                &self.router_state,
+                &self.handler,
+            )
+            .await;
+            return Err(e);
+        }
 
         Ok(link)
     }
