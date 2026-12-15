@@ -422,7 +422,8 @@ pub(crate) async fn ensure_link(
 ///
 /// Called for every link use while `local_sent` is false, so a
 /// preflight that failed (no local agent yet, a lost packet) is retried
-/// on the next send instead of leaving the peer stuck.
+/// on the next send instead of leaving the peer stuck. Only one caller
+/// per peer sends at a time; see [`start_preflight`].
 async fn ensure_preflight_sent(
     peer_url: &Url,
     local_main_identity: AddressHash,
@@ -481,25 +482,18 @@ pub(crate) async fn start_preflight(
     endpoint: &DynEndpoint,
     state: &RouterState,
 ) -> kitsune2_api::K2Result<()> {
-    // Guard against concurrent callers: only the first caller to
-    // flip `local_sent` from false→true actually sends the preflight.
-    // Note: we do NOT check `remote_received` here — the remote may
-    // have already sent its preflight before we reached this point
-    // (races against `wait_for_link_active`), but we still need to
-    // send ours so the remote can mark its own state Ready.
-    // Claim the "sending preflight" role without committing
-    // `local_sent = true` yet — we only flip that after the send
-    // actually succeeds on the wire. If the send errors (e.g. the rns
-    // link isn't actually Active despite our earlier poll), we want
-    // the state machine to remain in a retryable shape rather than
-    // permanently stuck.
-    {
-        let pf = peer_state.preflight_state.lock().expect("poison");
-        if pf.local_sent {
-            trace!(?peer_url, "preflight already sent");
-            return Ok(());
-        }
-    }
+    // Claim the send under the same lock that guards `local_sent`, so
+    // at most one preflight per peer is in flight. A caller that finds
+    // the preflight sent, or another caller sending it, returns and
+    // leaves readiness to `wait_for_preflight_ready`. Note: we do NOT
+    // check `remote_received` here: the remote's preflight may already
+    // have arrived, but we still need to send ours so the remote can
+    // mark its own state Ready. `local_sent` only flips after the send
+    // succeeds, so a failed send leaves the state retryable.
+    let Some(claim) = PreflightSendClaim::take(peer_state) else {
+        trace!(?peer_url, "preflight already sent or in flight");
+        return Ok(());
+    };
 
     let preflight_bytes = handler.peer_connect(peer_url.clone()).await?;
     let frame = ReticulumFrame::Preflight {
@@ -509,19 +503,9 @@ pub(crate) async fn start_preflight(
     let encoded = encode_frame(&frame, state.max_frame_bytes)?;
     send_over_link(link, &encoded, endpoint, state).await?;
 
-    // Send succeeded — now commit the state flip and see if we just
+    // Send succeeded: commit the state flip and see if we just
     // completed preflight (remote's frame may have arrived already).
-    let (newly_ready, pf_after_local_sent) = {
-        let mut pf = peer_state.preflight_state.lock().expect("poison");
-        if pf.local_sent {
-            // Another caller won the race between our lock release
-            // above and this one. They'll handle the post-send bits.
-            return Ok(());
-        }
-        let was_ready = pf.is_ready();
-        pf.local_sent = true;
-        (!was_ready && pf.is_ready(), *pf)
-    };
+    let (newly_ready, pf_after_local_sent) = claim.complete();
     info!(
         %peer_url,
         local_sent = pf_after_local_sent.local_sent,
@@ -535,6 +519,55 @@ pub(crate) async fn start_preflight(
         drain_pending_data(peer_url, peer_state, handler).await;
     }
     Ok(())
+}
+
+/// The right to send our preflight to a peer, taken by
+/// [`start_preflight`]. Holds the peer's `local_sending` flag. If it
+/// is dropped before [`Self::complete`] (the send failed, timed out or
+/// its future was cancelled), the flag is cleared so a later caller
+/// sends again.
+struct PreflightSendClaim<'a> {
+    peer_state: &'a PeerState,
+    completed: bool,
+}
+
+impl<'a> PreflightSendClaim<'a> {
+    /// Take the claim, unless our preflight is sent already or another
+    /// caller holds the claim.
+    fn take(peer_state: &'a PeerState) -> Option<Self> {
+        let mut pf = peer_state.preflight_state.lock().expect("poison");
+        if pf.local_sent || pf.local_sending {
+            return None;
+        }
+        pf.local_sending = true;
+        Some(Self {
+            peer_state,
+            completed: false,
+        })
+    }
+
+    /// Mark the preflight sent and release the claim. Returns whether
+    /// this made the peer ready, and the state after the flip.
+    fn complete(mut self) -> (bool, crate::peer_state::PreflightState) {
+        self.completed = true;
+        let mut pf = self.peer_state.preflight_state.lock().expect("poison");
+        let was_ready = pf.is_ready();
+        pf.local_sending = false;
+        pf.local_sent = true;
+        (!was_ready && pf.is_ready(), *pf)
+    }
+}
+
+impl Drop for PreflightSendClaim<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.peer_state
+                .preflight_state
+                .lock()
+                .expect("poison")
+                .local_sending = false;
+        }
+    }
 }
 
 /// Drain any Data frames buffered while preflight was incomplete and
@@ -1111,6 +1144,9 @@ pub(crate) async fn remove_link(
         match states.get(&peer_url) {
             Some(ps) => match ps.remove_link(&space_id, link_id) {
                 LinkRemoval::Removed { last_link } => {
+                    if !last_link {
+                        reset_unready_local_preflight(&peer_url, ps);
+                    }
                     let count = ps.link_count();
                     (last_link, count == 0, count)
                 }
@@ -1141,6 +1177,23 @@ pub(crate) async fn remove_link(
         state.peer_states.write().expect("poison").remove(&peer_url);
         info!(%peer_url, "[pf] PeerState dropped (last link closed)");
         handler.peer_disconnect(peer_url, reason);
+    }
+}
+
+/// After one of a peer's links is removed while others stay open: if
+/// the peer is not ready although our preflight went out, clear
+/// `local_sent`, so the next use of a remaining link sends it again.
+/// The preflight may have been lost with the removed link. Without
+/// this, the peer would stay not ready until all its links closed.
+/// A duplicate preflight is harmless: the remote validates it again.
+fn reset_unready_local_preflight(peer_url: &Url, peer_state: &PeerState) {
+    let mut pf = peer_state.preflight_state.lock().expect("poison");
+    if pf.local_sent && !pf.is_ready() {
+        pf.local_sent = false;
+        debug!(
+            %peer_url,
+            "[pf] link removed before preflight completed -- will resend ours"
+        );
     }
 }
 

@@ -57,6 +57,11 @@ pub(crate) struct PreflightState {
     pub local_sent: bool,
     /// We have received the remote's preflight.
     pub remote_received: bool,
+    /// A caller is sending our preflight now. At most one send per
+    /// peer is in flight: a caller that finds this set leaves the send
+    /// to the holder. The holder clears it when its send ends, whether
+    /// it succeeded or not.
+    pub local_sending: bool,
 }
 
 impl PreflightState {
