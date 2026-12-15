@@ -188,14 +188,8 @@ async fn concurrent_callers_send_one_preflight() {
             if i % 2 == 0 { "alpha" } else { "beta" },
         ));
     }
-    // Give every caller time to reach the send.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        alpha.started() + beta.started(),
-        1,
-        "only the first caller may start a preflight send"
-    );
-    // Losers return at once without sending.
+    // Losers return at once without sending. Once all have returned,
+    // every one of them has passed the claim.
     for h in others {
         tokio::time::timeout(Duration::from_secs(2), h)
             .await
@@ -203,6 +197,11 @@ async fn concurrent_callers_send_one_preflight() {
             .unwrap()
             .expect("a caller that lost the claim returns Ok");
     }
+    assert_eq!(
+        alpha.started() + beta.started(),
+        1,
+        "only the first caller may start a preflight send"
+    );
 
     alpha.gate.add_permits(16);
     beta.gate.add_permits(16);
@@ -218,8 +217,36 @@ async fn concurrent_callers_send_one_preflight() {
     );
 }
 
-/// A send that fails while others wait on it releases the claim, and a
-/// later call sends the preflight again.
+fn spawn_wait_ready(
+    fx: &Fixture,
+    link: &Arc<GatedLink>,
+) -> tokio::task::JoinHandle<K2Result<()>> {
+    let node = fx.node.clone();
+    let handler = fx.handler.clone();
+    let state = fx.state.clone();
+    let peer_url = fx.peer_url.clone();
+    let peer_state = fx.peer_state.clone();
+    let link: DynLink = link.clone();
+    tokio::spawn(async move {
+        crate::routers::wait_for_preflight_ready(
+            &peer_url,
+            node.local_identity_hash(),
+            &link,
+            &peer_state,
+            &handler,
+            node.endpoint(),
+            &state,
+            Duration::from_secs(5),
+        )
+        .await
+    })
+}
+
+/// A caller waiting for readiness while another caller's preflight
+/// send is in flight (a loser of the claim) learns promptly that the
+/// send failed: it sends the preflight itself, well before the
+/// readiness timeout, and returns its own send's error if that fails
+/// too. Each failure releases the claim, and a later call sends again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_send_releases_the_claim() {
     let alpha = GatedLink::new(0x11, 0xbb);
@@ -228,53 +255,45 @@ async fn failed_send_releases_the_claim() {
 
     let first = spawn_ensure_link(&fx, "alpha");
     wait_for_started(&alpha, 1).await;
+    let loser = spawn_wait_ready(&fx, &alpha);
 
-    // A concurrent caller does not send, and its wait for readiness
-    // ends in an error rather than hanging.
-    let loser = spawn_ensure_link(&fx, "alpha");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(alpha.started(), 1, "loser must not send");
-    tokio::time::timeout(Duration::from_secs(2), loser)
-        .await
-        .expect("a caller that lost the claim must not block")
-        .unwrap()
-        .expect("loser returns Ok");
-
+    // The winner's send fails. The loser sends instead.
     alpha.gate.add_permits(1);
     assert!(first.await.unwrap().is_err(), "winner's send fails");
+    let failed_at = std::time::Instant::now();
+    wait_for_started(&alpha, 2).await;
     assert!(
-        crate::routers::wait_for_preflight_ready(
-            &fx.peer_state,
-            Duration::from_millis(100),
-        )
-        .await
-        .is_err(),
-        "a waiter gets an error once the winner failed"
-    );
-    assert!(
-        !fx.peer_state
-            .preflight_state
-            .lock()
-            .expect("poison")
-            .local_sent
+        failed_at.elapsed() < Duration::from_secs(1),
+        "the loser retries at once, not after its readiness timeout"
     );
 
-    // The claim is free again: the next call sends.
+    // The loser's own send fails too: it returns that error promptly.
+    alpha.gate.add_permits(1);
+    let res = tokio::time::timeout(Duration::from_secs(1), loser)
+        .await
+        .expect("the loser returns before its readiness timeout")
+        .unwrap();
+    assert!(res.is_err(), "the loser reports its send's failure");
+    {
+        let pf = fx.peer_state.preflight_state.lock().expect("poison");
+        assert!(!pf.local_sent && !pf.local_sending, "claim released");
+    }
+
+    // The claim is free again: the next waiter sends, and is ready once
+    // the peer's preflight is in.
+    fx.peer_state
+        .preflight_state
+        .lock()
+        .expect("poison")
+        .remote_received = true;
     alpha.fail.store(false, Ordering::SeqCst);
     alpha.gate.add_permits(1);
-    spawn_ensure_link(&fx, "alpha")
+    spawn_wait_ready(&fx, &alpha)
         .await
         .unwrap()
-        .expect("retry sends");
-    assert_eq!(alpha.started(), 2, "retry must send again");
+        .expect("retry sends and the peer is ready");
+    assert_eq!(alpha.started(), 3, "retry must send again");
     assert_eq!(alpha.preflights_sent(), 1);
-    assert!(
-        fx.peer_state
-            .preflight_state
-            .lock()
-            .expect("poison")
-            .local_sent
-    );
 }
 
 /// A preflight send whose future is dropped mid-flight releases the

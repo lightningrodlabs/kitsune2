@@ -1412,19 +1412,47 @@ pub(crate) fn link_is_active(link: &DynLink) -> bool {
 /// receive the remote's preflight in response — is a serviceable
 /// proxy for "the link's preflight handshake is done in both
 /// directions."
+///
+/// While waiting, whenever our preflight is neither sent nor being
+/// sent, this sends it over `link` (see [`ensure_preflight_sent`]). That
+/// happens when another caller held the send claim and its send failed,
+/// or when `local_sent` was reset (a link closed, or the peer asked for
+/// our preflight). So a waiter learns of a failed send at once and
+/// retries it, instead of waiting out `timeout`. If its own send fails,
+/// it returns that error.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn wait_for_preflight_ready(
+    peer_url: &Url,
+    local_main_identity: AddressHash,
+    link: &DynLink,
     peer_state: &Arc<PeerState>,
+    handler: &Arc<TxImpHnd>,
+    endpoint: &DynEndpoint,
+    state: &RouterState,
     timeout: std::time::Duration,
 ) -> kitsune2_api::K2Result<()> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if peer_state
-            .preflight_state
-            .lock()
-            .expect("poison")
-            .is_ready()
-        {
+        let (ready, unsent) = {
+            let pf = peer_state.preflight_state.lock().expect("poison");
+            (pf.is_ready(), !pf.local_sent && !pf.local_sending)
+        };
+        if ready {
             return Ok(());
+        }
+        if unsent {
+            debug!(%peer_url, "[pf] our preflight is not out -- sending it");
+            ensure_preflight_sent(
+                peer_url,
+                local_main_identity,
+                link,
+                peer_state,
+                handler,
+                endpoint,
+                state,
+            )
+            .await?;
+            continue;
         }
         if std::time::Instant::now() >= deadline {
             return Err(kitsune2_api::K2Error::other(format!(

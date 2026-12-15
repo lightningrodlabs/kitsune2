@@ -417,7 +417,13 @@ impl ReticulumTransport {
         // remote's preflight back -- is a reasonable proxy that
         // says "the link is bidirectionally ready."
         if let Err(e) = routers::wait_for_preflight_ready(
+            remote_url,
+            self.node.local_identity_hash(),
+            &link,
             &peer_state,
+            &self.handler,
+            self.node.endpoint(),
+            &self.router_state,
             std::time::Duration::from_secs(config.connect_timeout_s as u64),
         )
         .await
@@ -596,7 +602,7 @@ impl TxImp for ReticulumTransport {
             // exists, the exchange has run or is in flight on it, so
             // wait for it rather than open another. Our preflight may
             // not have gone out (it failed, or was reset after a lost
-            // link): send it first, or nothing would make the peer
+            // link): the wait sends it, or nothing would make the peer
             // ready.
             let existing = self
                 .router_state
@@ -608,7 +614,7 @@ impl TxImp for ReticulumTransport {
             if let Some(peer_state) = existing
                 && let Some(link) = peer_state.any_link()
             {
-                routers::ensure_preflight_sent(
+                return routers::wait_for_preflight_ready(
                     &peer,
                     self.node.local_identity_hash(),
                     &link,
@@ -616,10 +622,6 @@ impl TxImp for ReticulumTransport {
                     &self.handler,
                     self.node.endpoint(),
                     &self.router_state,
-                )
-                .await?;
-                return routers::wait_for_preflight_ready(
-                    &peer_state,
                     std::time::Duration::from_secs(
                         self.config.connect_timeout_s as u64,
                     ),
