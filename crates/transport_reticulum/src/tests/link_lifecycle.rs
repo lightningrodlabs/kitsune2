@@ -599,3 +599,82 @@ async fn dial_over_existing_link_sends_missing_preflight() {
         .await
         .expect("B's dial over its link to A completes");
 }
+
+/// When the peer's preflight does not arrive within the connect
+/// timeout, `send` closes the link and removes it, so the next attempt
+/// opens a fresh one. Here B never sends its preflight: it has no local
+/// agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preflight_timeout_closes_and_removes_the_link() {
+    let ep_a = FakeEndpoint::new();
+    let ep_b = FakeEndpoint::new();
+    let a_hash = AddressHash::new([0xa9; 16]);
+    let b_identity = crate::test_utils::fake_identity();
+    let b_hash = b_identity.address_hash;
+    let config = crate::ReticulumTransportConfig {
+        connect_timeout_s: 1,
+        ..Default::default()
+    };
+    let node_a = crate::node::ReticulumNode::new(ep_a.clone(), a_hash);
+    let node_b = crate::node::ReticulumNode::new(ep_b.clone(), b_hash);
+    let (rec_a, _) = super::routers::mk_handler();
+    let (rec_b, _) = super::routers::mk_handler();
+    let tx_a = crate::create_reticulum_transport(
+        config.clone(),
+        rec_a.clone(),
+        node_a.clone(),
+    )
+    .await
+    .unwrap();
+    let tx_b = crate::create_reticulum_transport(config, rec_b, node_b)
+        .await
+        .unwrap();
+    FakeEndpoint::pair(&ep_a, a_hash, &ep_b, b_hash);
+    tx_a.register_space_handler(
+        space("alpha"),
+        Arc::new(RecordingSpaceHandler::default()),
+    );
+    tx_b.register_space_handler(
+        space("alpha"),
+        Arc::new(super::routers::JoinLaterSpaceHandler::default()),
+    );
+    wait_until("both space destinations", || {
+        ep_a.destinations_added.lock().expect("poison").len() == 1
+            && ep_b.destinations_added.lock().expect("poison").len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    ep_a.inject_announce(crate::test_utils::fake_announce(
+        crate::types::DestinationName::new("kitsune2", "alpha"),
+        b_identity,
+    ));
+    wait_until("B's identity in A's cache", || {
+        node_a.get_peer_identity(&b_hash).is_some()
+    })
+    .await;
+
+    let b_url = identity_hash_to_url(&b_hash).unwrap();
+    let start = std::time::Instant::now();
+    let res = tx_a
+        .send_space_notify(
+            b_url.clone(),
+            space("alpha"),
+            Bytes::from_static(b"x"),
+        )
+        .await;
+    assert!(res.is_err(), "B's preflight never arrives");
+    assert!(
+        start.elapsed() >= Duration::from_secs(1),
+        "waited the timeout"
+    );
+
+    let link = ep_a.links_issued.lock().expect("poison")[0].clone();
+    assert!(*link.closed.lock().expect("poison"), "the link is closed");
+    assert!(
+        tx_a.get_connected_peers().await.unwrap().is_empty(),
+        "the link and the peer's state are removed"
+    );
+    let disconnects = rec_a.peer_disconnects.lock().expect("poison").clone();
+    assert_eq!(disconnects.len(), 1);
+    assert_eq!(disconnects[0].0, b_url);
+}
