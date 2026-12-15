@@ -42,8 +42,8 @@ use kitsune2_transport_reticulum::{
     internal_testing,
 };
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -72,6 +72,17 @@ impl TxHandler for RecHandler {}
 #[derive(Debug, Default)]
 struct RecSpaceHandler {
     notifies: Mutex<Vec<(Url, SpaceId, Bytes)>>,
+    /// While true, `recv_space_notify` blocks, which stalls the
+    /// transport's data router.
+    stalled: Mutex<bool>,
+    unstalled: Condvar,
+}
+
+impl RecSpaceHandler {
+    fn set_stalled(&self, stalled: bool) {
+        *self.stalled.lock().expect("poison") = stalled;
+        self.unstalled.notify_all();
+    }
 }
 
 impl TxBaseHandler for RecSpaceHandler {}
@@ -83,6 +94,12 @@ impl TxSpaceHandler for RecSpaceHandler {
         space_id: SpaceId,
         data: Bytes,
     ) -> K2Result<()> {
+        let stalled = self.stalled.lock().expect("poison");
+        drop(
+            self.unstalled
+                .wait_while(stalled, |stalled| *stalled)
+                .expect("poison"),
+        );
         self.notifies.lock().unwrap().push((peer, space_id, data));
         Ok(())
     }
@@ -317,4 +334,62 @@ async fn inbound_peer_known_after_remote_identified() {
 
     let connected = pair.trans_b.get_connected_peers().await.expect("peers");
     assert_eq!(connected, vec![a_url], "B lists A as its one peer");
+}
+
+/// A burst of frames that arrives while B's consumer is stalled is
+/// held, not dropped.
+///
+/// B's space handler is blocked while A
+/// sends more frames than the bridge's data channel holds. The Beechat
+/// link-event broadcast then has to buffer the rest until B drains.
+/// When that broadcast was 16 deep, the bridge lagged and the overflow
+/// was lost for good: Reticulum link packets are not retransmitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burst_while_receiver_stalled_is_not_lost_beechat() {
+    const FRAMES: usize = 400;
+
+    let pair = setup_pair(b"beechat-burst").await;
+    let b_url = internal_testing::identity_hash_to_url(
+        &pair.node_b.local_identity_hash(),
+    )
+    .expect("b url");
+
+    // Open the link and finish the preflight before the burst.
+    pair.trans_a
+        .send_space_notify(
+            b_url.clone(),
+            pair.space.clone(),
+            Bytes::from_static(b"warm-up"),
+        )
+        .await
+        .expect("send warm-up");
+    pair.wait_for_notify_at_b().await;
+
+    // Stall B's data router inside `recv_space_notify`.
+    pair.space_b.set_stalled(true);
+    for i in 0..FRAMES {
+        pair.trans_a
+            .send_space_notify(
+                b_url.clone(),
+                pair.space.clone(),
+                Bytes::from(format!("frame {i}")),
+            )
+            .await
+            .expect("send burst frame");
+    }
+    // Let B's Beechat transport take in the whole burst.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    pair.space_b.set_stalled(false);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let got = pair.space_b.notifies.lock().expect("poison").len();
+        if got == FRAMES + 1 {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("B received {got} of {} frames", FRAMES + 1);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

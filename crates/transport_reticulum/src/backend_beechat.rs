@@ -51,6 +51,16 @@ pub(crate) type SharedTransport =
 /// absorb bursts, lag instead of dropping on contention.
 const BRIDGE_CHANNEL_SIZE: usize = 256;
 
+/// Capacity of the Beechat transport's event broadcast channels.
+///
+/// Link data reaches the bridges through these channels. A bridge more
+/// than this many events behind loses the overflow, and Reticulum link
+/// packets are not retransmitted. Beechat's default of 16 was smaller
+/// than an ordinary burst: a gossip round's fetch responses alone
+/// overflowed it when a bridge task was scheduled late. Matches the
+/// LXMF-rs transport's event channels.
+const EVENT_CHANNEL_CAPACITY: usize = 1024;
+
 /// Per-link cached status, shared with `RealLink::status()`. Mirrors
 /// the LXMF-rs backend — the Beechat `Link::status` is behind a
 /// `tokio::Mutex`, so reading it from `RealLink::status()` (sync) is
@@ -77,7 +87,8 @@ pub(crate) async fn create_endpoint_from_config(
     let mut transport_config = reticulum::transport::TransportConfig::new(
         format!("kitsune2-{}", identity_hash.to_hex_string()),
         &identity,
-    );
+    )
+    .set_event_capacity(EVENT_CHANNEL_CAPACITY);
 
     // Optional Beechat-only flags. Each is surfaced via
     // `ReticulumTransportConfig::beechat`; all are `Option<bool>` with
@@ -101,15 +112,8 @@ pub(crate) async fn create_endpoint_from_config(
     let transport = transport_config.build();
     let transport = Arc::new(TokioMutex::new(transport));
 
-    // Subscribe to the broadcast channels BEFORE starting interfaces.
-    // Beechat's `Transport::new` creates internal `broadcast::channel(16)`
-    // senders for link events and spins up a `spawn_link_data_forwarder`
-    // subscriber. If we wait until `RealEndpoint::new` to subscribe,
-    // events emitted during interface startup fill the buffer. Because
-    // the broadcast frees a slot only once ALL subscribers have read it,
-    // the forwarder's unread events reduce our effective capacity — and
-    // we see `Lagged(1)` on the very first data burst even with pacing.
-    // Subscribing here ensures our receivers are active from the start.
+    // Subscribe to the broadcast channels BEFORE starting interfaces,
+    // so the bridges see every event from the start.
     let (announce_rx, inbound_link_rx, outbound_link_rx) = {
         let t = transport.lock().await;
         (
