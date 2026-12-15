@@ -761,7 +761,20 @@ impl TxImp for ReticulumTransport {
                 h.abort();
             }
         }
-        self.router_state.unregister_space(&space_id);
+        let links = routers::unregister_space(
+            &self.router_state,
+            &self.handler,
+            &space_id,
+        );
+        if !links.is_empty() {
+            tokio::spawn(async move {
+                for link in links {
+                    if let Err(e) = link.close().await {
+                        debug!(?e, link_id = ?link.id(), "closing link failed");
+                    }
+                }
+            });
+        }
         node.unregister_space(&space_id);
     }
 }

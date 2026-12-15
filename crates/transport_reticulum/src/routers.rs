@@ -138,18 +138,39 @@ impl RouterState {
             .expect("poison")
             .insert(dest_hash, space_id);
     }
+}
 
-    pub(crate) fn unregister_space(&self, space_id: &SpaceId) {
-        self.dest_hash_to_space
-            .write()
-            .expect("poison")
-            .retain(|_, v| v != space_id);
-        // Also drop any links for that space.
-        self.link_registry
-            .write()
-            .expect("poison")
-            .retain(|_, entry| &entry.space_id != space_id);
+/// Forget `space_id`: its destination, and its links. Each link is
+/// removed as [`remove_link`] does, so a peer whose last link it was is
+/// disconnected. Returns the removed links, which the caller must
+/// close; the close the backend reports later finds nothing to remove.
+pub(crate) fn unregister_space(
+    state: &RouterState,
+    handler: &Arc<TxImpHnd>,
+    space_id: &SpaceId,
+) -> Vec<DynLink> {
+    state
+        .dest_hash_to_space
+        .write()
+        .expect("poison")
+        .retain(|_, v| v != space_id);
+    let links: Vec<DynLink> = state
+        .link_registry
+        .read()
+        .expect("poison")
+        .values()
+        .filter(|entry| &entry.space_id == space_id)
+        .map(|entry| entry.link.clone())
+        .collect();
+    for link in &links {
+        remove_link_now(
+            &link.id(),
+            Some("space unregistered".to_string()),
+            state,
+            handler,
+        );
     }
+    links
 }
 
 /// Spawn the inbound-link router. Returns an abort handle the caller
@@ -1266,6 +1287,17 @@ async fn dispatch_data_frame(
 /// which is not yet implemented. The function exists so the data router
 /// and tests can trigger the teardown path uniformly.
 pub(crate) async fn remove_link(
+    link_id: &LinkId,
+    reason: Option<String>,
+    state: &RouterState,
+    handler: &Arc<TxImpHnd>,
+) {
+    remove_link_now(link_id, reason, state, handler);
+}
+
+/// [`remove_link`], for callers that cannot await. Nothing in it
+/// awaits.
+fn remove_link_now(
     link_id: &LinkId,
     reason: Option<String>,
     state: &RouterState,

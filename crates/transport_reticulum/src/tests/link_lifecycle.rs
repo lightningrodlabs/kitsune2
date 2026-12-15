@@ -323,3 +323,147 @@ async fn repeated_preflights_are_rate_limited() {
         "one reply per admitted preflight"
     );
 }
+
+/// Router state, with node A (0xaa) knowing the identity of peer P,
+/// over an unpaired fake endpoint.
+struct RouterFixture {
+    endpoint: Arc<FakeEndpoint>,
+    node: Arc<crate::node::ReticulumNode>,
+    rec: Arc<RecordingHandler>,
+    handler: Arc<kitsune2_api::TxImpHnd>,
+    state: crate::routers::RouterState,
+    peer_url: Url,
+}
+
+fn router_fixture() -> RouterFixture {
+    let endpoint = FakeEndpoint::new();
+    let node = crate::node::ReticulumNode::new(
+        endpoint.clone(),
+        AddressHash::new([0xaa; 16]),
+    );
+    let peer = crate::test_utils::fake_identity();
+    node.identity_cache()
+        .write()
+        .expect("poison")
+        .insert(peer.address_hash, peer);
+    let (rec, handler) = super::routers::mk_handler();
+    let state = crate::routers::RouterState::new(1024 * 1024, 5, 30);
+    state.register_dest(AddressHash::new([0x71; 16]), space("alpha"));
+    RouterFixture {
+        endpoint,
+        node,
+        rec,
+        handler,
+        state,
+        peer_url: identity_hash_to_url(&peer.address_hash).unwrap(),
+    }
+}
+
+impl RouterFixture {
+    async fn ensure_link(&self, s: &str) -> crate::destination::DynLink {
+        crate::routers::ensure_link(
+            &self.node,
+            &self.handler,
+            &self.state,
+            &self.peer_url,
+            &space(s),
+        )
+        .await
+        .unwrap()
+        .0
+    }
+
+    fn peer_state(&self) -> Option<Arc<crate::peer_state::PeerState>> {
+        self.state
+            .peer_states
+            .read()
+            .expect("poison")
+            .get(&self.peer_url)
+            .cloned()
+    }
+}
+
+/// Unregistering a space removes its links from the peer's state, not
+/// only from the registry. With the peer's last link gone, the peer is
+/// disconnected; a later close of that link changes nothing; and when
+/// the space registers again, a fresh link is opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unregister_space_removes_its_links_from_peer_state() {
+    let fx = router_fixture();
+    let link = fx.ensure_link("alpha").await;
+    assert_eq!(fx.endpoint.links_issued.lock().expect("poison").len(), 1);
+
+    let removed = crate::routers::unregister_space(
+        &fx.state,
+        &fx.handler,
+        &space("alpha"),
+    );
+    assert_eq!(removed.len(), 1, "the space's link is handed back to close");
+    assert!(fx.peer_state().is_none(), "the peer has no links left");
+    assert_eq!(
+        fx.rec.peer_disconnects.lock().expect("poison").len(),
+        1,
+        "the peer is disconnected"
+    );
+    assert!(fx.state.link_registry.read().expect("poison").is_empty());
+
+    // The backend reports the close later. Nothing changes.
+    crate::routers::remove_link(&link.id(), None, &fx.state, &fx.handler).await;
+    assert_eq!(fx.rec.peer_disconnects.lock().expect("poison").len(), 1);
+
+    // The space registers again: the next use opens a fresh link.
+    fx.state
+        .register_dest(AddressHash::new([0x71; 16]), space("alpha"));
+    fx.ensure_link("alpha").await;
+    assert_eq!(
+        fx.endpoint.links_issued.lock().expect("poison").len(),
+        2,
+        "a fresh link, not the unregistered one"
+    );
+}
+
+/// Unregistering one space keeps the peer's links in other spaces, and
+/// the peer stays connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unregister_space_keeps_links_in_other_spaces() {
+    let fx = router_fixture();
+    let peer_state = crate::peer_state::PeerState::new();
+    for (s, id) in [("alpha", 0x21u8), ("beta", 0x22)] {
+        let link: crate::destination::DynLink = FakeLink::new(id, 0xbb, 0x77);
+        peer_state.insert_link(space(s), link.clone());
+        fx.state.link_registry.write().expect("poison").insert(
+            link.id(),
+            crate::routers::RegisteredLink {
+                peer_url: fx.peer_url.clone(),
+                space_id: space(s),
+                link,
+            },
+        );
+    }
+    fx.state
+        .peer_states
+        .write()
+        .expect("poison")
+        .insert(fx.peer_url.clone(), peer_state.clone());
+
+    crate::routers::unregister_space(&fx.state, &fx.handler, &space("alpha"));
+    assert!(peer_state.get_link(&space("alpha")).is_none());
+    assert!(peer_state.get_link(&space("beta")).is_some());
+    assert!(fx.peer_state().is_some());
+    assert!(fx.rec.peer_disconnects.lock().expect("poison").is_empty());
+}
+
+/// The transport's `unregister_space` closes the space's links.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transport_unregister_space_closes_its_links() {
+    let p = pair(&["alpha"], 5).await;
+    p.tx_a.dial(space("alpha"), p.b_url.clone()).await.unwrap();
+    let a_link = p.ep_a.links_issued.lock().expect("poison")[0].clone();
+
+    p.tx_a.unregister_space(space("alpha")).await;
+    wait_until("A's link in the space to close", || {
+        *a_link.closed.lock().expect("poison")
+    })
+    .await;
+    assert_eq!(p.rec_a.peer_disconnects.lock().expect("poison").len(), 1);
+}
