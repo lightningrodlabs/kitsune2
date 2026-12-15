@@ -273,10 +273,13 @@ async fn route_new_link(
 }
 
 /// Get the link to `remote_url` for `space_id`, opening it if there is
-/// none yet. A new link is registered. While our preflight to the peer
-/// has not gone out, the link is waited on until `Active` and the
-/// preflight is sent (see [`ensure_preflight_sent`]). Does not wait for
-/// the exchange to finish.
+/// none yet. A new link is registered. The returned link is `Active`:
+/// every link, new or reused, is waited on until it is (see
+/// [`wait_active_or_close`]), because both backends' sends are
+/// fire-and-forget and a frame sent on a `Pending` link is lost. While
+/// our preflight to the peer has not gone out, it is sent (see
+/// [`ensure_preflight_sent`]). Does not wait for the exchange to
+/// finish.
 ///
 /// Shared by `TxImp::send` / `TxImp::dial` (which then wait for
 /// preflight) and the agent info fetch (which does not need it).
@@ -301,6 +304,7 @@ pub(crate) async fn ensure_link(
     if let Some(peer_state) = existing
         && let Some(link) = peer_state.get_link(space_id)
     {
+        wait_active_or_close(remote_url, &link, state, handler).await?;
         ensure_preflight_sent(
             remote_url,
             node.local_identity_hash(),
@@ -345,6 +349,7 @@ pub(crate) async fn ensure_link(
     }
 
     if let Some(link) = peer_state.get_link(space_id) {
+        wait_active_or_close(remote_url, &link, state, handler).await?;
         ensure_preflight_sent(
             remote_url,
             node.local_identity_hash(),
@@ -396,6 +401,7 @@ pub(crate) async fn ensure_link(
         },
     );
 
+    wait_active_or_close(remote_url, &link, state, handler).await?;
     ensure_preflight_sent(
         remote_url,
         node.local_identity_hash(),
@@ -409,16 +415,38 @@ pub(crate) async fn ensure_link(
     Ok((link, peer_state))
 }
 
-/// Send our preflight to the peer over `link`, unless it went out
-/// already.
+/// Wait up to `connect_timeout_s` for `link` to become `Active`.
 ///
 /// rns returns a link object at once, but the link stays `Pending` /
 /// `Handshake` until the proof round-trip completes. Sending before
 /// then races the remote: the local send may report success while the
-/// remote drops the packets because its end is not `Active` yet. So
-/// this first waits up to `connect_timeout_s` for the link to become
-/// `Active`. If it does not, the link is closed and removed, so the
-/// next attempt opens a fresh one.
+/// remote drops the packets because its end is not `Active` yet. If the
+/// link does not become `Active`, it is closed and removed, so the next
+/// attempt opens a fresh one.
+async fn wait_active_or_close(
+    peer_url: &Url,
+    link: &DynLink,
+    state: &RouterState,
+    handler: &Arc<TxImpHnd>,
+) -> K2Result<()> {
+    let timeout = Duration::from_secs(state.connect_timeout_s as u64);
+    if let Err(e) = wait_for_link_active(link, timeout).await {
+        debug!(?e, %peer_url, link_id = ?link.id(), "link did not become active -- closing");
+        close_and_remove_link(
+            link,
+            format!("link did not become active: {e}"),
+            state,
+            handler,
+        )
+        .await;
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Send our preflight to the peer over `link`, unless it went out
+/// already. The link is first waited on until `Active` (see
+/// [`wait_active_or_close`]).
 ///
 /// Called for every link use while `local_sent` is false, so a
 /// preflight that failed (no local agent yet, a lost packet) is retried
@@ -441,18 +469,7 @@ async fn ensure_preflight_sent(
     {
         return Ok(());
     }
-    let timeout = Duration::from_secs(state.connect_timeout_s as u64);
-    if let Err(e) = wait_for_link_active(link, timeout).await {
-        debug!(?e, %peer_url, link_id = ?link.id(), "link did not become active -- closing");
-        close_and_remove_link(
-            link,
-            format!("link did not become active: {e}"),
-            state,
-            handler,
-        )
-        .await;
-        return Err(e);
-    }
+    wait_active_or_close(peer_url, link, state, handler).await?;
     start_preflight(
         peer_url,
         local_main_identity,

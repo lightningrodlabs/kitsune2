@@ -44,7 +44,6 @@ use crate::frame::{ReticulumFrame, encode_frame};
 use crate::node::ReticulumNode;
 use crate::routers::{
     RegisteredLink, RouterState, ensure_link, send_over_link,
-    wait_for_link_active,
 };
 use crate::types::Identity;
 use crate::url::identity_hash_to_url;
@@ -350,12 +349,6 @@ impl LinkAgentInfoFetch {
             &self.state,
             &peer_url,
             &space,
-        )
-        .await?;
-        // The link may be a fresh one another task is still opening.
-        wait_for_link_active(
-            &link,
-            Duration::from_secs(self.state.connect_timeout_s as u64),
         )
         .await?;
 

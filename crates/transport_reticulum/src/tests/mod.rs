@@ -3,6 +3,7 @@
 mod agent_fetch;
 mod bootstrap;
 mod config;
+mod link_lifecycle;
 mod preflight_claim;
 mod routers;
 mod task_management;

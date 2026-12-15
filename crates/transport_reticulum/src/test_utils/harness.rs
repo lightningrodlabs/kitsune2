@@ -63,6 +63,9 @@ pub(crate) struct FakeEndpoint {
     pairing: Mutex<Option<Pairing>>,
     /// Id source for links issued to a paired endpoint.
     next_link_id: std::sync::atomic::AtomicU8,
+    /// Links this endpoint opens with `link_to` start `Pending` while
+    /// this is set, until the test sets them `Active`.
+    pub(crate) new_links_pending: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for FakeEndpoint {
@@ -89,6 +92,7 @@ impl FakeEndpoint {
             ),
             pairing: Mutex::new(None),
             next_link_id: std::sync::atomic::AtomicU8::new(0x60),
+            new_links_pending: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -201,6 +205,14 @@ impl Endpoint for FakeEndpoint {
                 }
                 Some((p.local.clone(), p.local_identity, p.remote.upgrade()?))
             });
+        let initial_status = if self
+            .new_links_pending
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            LinkStatus::Pending
+        } else {
+            LinkStatus::Active
+        };
         if let Some((local, local_identity, remote)) = paired {
             let id = self
                 .next_link_id
@@ -216,6 +228,7 @@ impl Endpoint for FakeEndpoint {
                 identity.address_hash,
                 AddressHash::new([0x77; 16]),
             );
+            ours.set_status(initial_status);
             *ours.remote.lock().expect("poison") =
                 Some((Arc::downgrade(&remote), link_id));
             let theirs =
@@ -233,6 +246,7 @@ impl Endpoint for FakeEndpoint {
         // which peers we opened links to.
         let peer_byte = identity.address_hash.as_slice()[0];
         let link = FakeLink::new(0x55, peer_byte, 0x77);
+        link.set_status(initial_status);
         self.links_issued.lock().unwrap().push(link.clone());
         Box::pin(async move { Ok(link as DynLink) })
     }
@@ -407,7 +421,6 @@ impl FakeLink {
     }
 
     /// Change the link status (e.g. to simulate a disconnect).
-    #[allow(dead_code)]
     pub(crate) fn set_status(&self, status: LinkStatus) {
         *self.status.lock().unwrap() = status;
     }

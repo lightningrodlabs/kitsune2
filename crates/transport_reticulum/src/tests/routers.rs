@@ -1431,7 +1431,7 @@ impl kitsune2_api::TxSpaceHandler for RecordingSpaceHandler {
     }
 }
 
-fn fast_config() -> crate::ReticulumTransportConfig {
+pub(super) fn fast_config() -> crate::ReticulumTransportConfig {
     crate::ReticulumTransportConfig {
         connect_timeout_s: 5,
         ..Default::default()
