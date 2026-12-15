@@ -335,6 +335,7 @@ impl ReticulumTransport {
             router_state.clone(),
             handler.clone(),
             node.endpoint().clone(),
+            node.local_identity_hash(),
         );
 
         let close_rx = node.endpoint().recv_link_closures().await?;

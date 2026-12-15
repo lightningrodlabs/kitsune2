@@ -98,7 +98,23 @@ Data-plane frames:
   [`PLAN-beechat-backend.md`](../../PLAN-beechat-backend.md)).
 
 A one-byte framing tag distinguishes preflight from data so the
-receiver can demultiplex without a length prefix.
+receiver can demultiplex without a length prefix. The frame layouts
+are documented in `src/frame.rs`.
+
+Each side sends one preflight per peer and is ready once it has sent
+its own and accepted the peer's. A preflight carries a "need reply"
+bit, set while its sender has not received the other side's
+preflight. The receiver answers such a preflight by sending its own
+again, so a lost preflight, or a peer that restarted while our links
+to it stayed open, recovers without waiting for every link to close.
+A reply asks for a reply only if its sender still lacks the peer's
+preflight, so ready peers do not keep exchanging them. Preflights are
+rate-limited per peer.
+
+Wire compatibility: the preflight frame with the "need reply" bit uses
+tag `0x05`. The older preflight frame (tag `0x00`, without the flags
+byte) is rejected, and an older node rejects tag `0x05` as unknown, so
+nodes on the two framings cannot complete a preflight with each other.
 
 ## Trait abstraction
 

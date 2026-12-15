@@ -29,8 +29,8 @@ use std::time::Duration;
 #[derive(Debug, Default)]
 pub(super) struct RecordingHandler {
     peer_connects: Mutex<Vec<Url>>,
-    peer_disconnects: Mutex<Vec<(Url, Option<String>)>>,
-    recvd: Mutex<Vec<(Url, Bytes)>>,
+    pub(super) peer_disconnects: Mutex<Vec<(Url, Option<String>)>>,
+    pub(super) recvd: Mutex<Vec<(Url, Bytes)>>,
     /// The bytes to return from `preflight_gather_outgoing`.
     outgoing_preflight: Bytes,
     /// `preflight_validate_incoming` rejects every preflight.
@@ -146,8 +146,8 @@ async fn links_router_inserts_peer_on_first_inbound_link() {
     assert_eq!(rec.peer_connects.lock().unwrap().len(), 1);
     let sent = link.sent.lock().unwrap();
     assert_eq!(sent.len(), 1, "preflight frame should have been sent");
-    // First byte should be the Preflight tag (0x00).
-    assert_eq!(sent[0][0], 0x00);
+    // First byte should be the Preflight tag.
+    assert_eq!(sent[0][0], crate::frame::TAG_PREFLIGHT);
 
     // Preflight state: local_sent=true, remote_received=false (we've
     // sent ours, haven't received theirs yet).
@@ -211,6 +211,7 @@ async fn unregistered_link_frames_do_not_delay_registered_links() {
         state.clone(),
         hnd.clone(),
         endpoint.clone(),
+        AddressHash::new([0u8; 16]),
     );
 
     let stray = AddressHash::new([0x99; 16]);
@@ -251,6 +252,7 @@ async fn frame_before_link_registration_is_delivered() {
         state.clone(),
         hnd.clone(),
         endpoint.clone(),
+        AddressHash::new([0u8; 16]),
     );
     let link = FakeLink::new(0x11, 0xbb, 0x77);
     // Preflight, then a Data frame shaped so the handler records it.
@@ -322,6 +324,7 @@ async fn data_router_buffers_frames_until_preflight_ready() {
         state.clone(),
         hnd.clone(),
         endpoint.clone(),
+        AddressHash::new([0u8; 16]),
     );
 
     // Inject a Data frame BEFORE remote's preflight has arrived —
@@ -379,6 +382,7 @@ async fn data_router_buffers_frames_until_preflight_ready() {
     let encoded_pf = encode_frame(
         &ReticulumFrame::Preflight {
             sender_main_identity: AddressHash::new([0xbb; 16]),
+            need_reply: false,
             payload: Bytes::from(inner),
         },
         1024,
@@ -427,6 +431,7 @@ async fn data_router_buffer_cap_drops_excess() {
         state.clone(),
         hnd.clone(),
         endpoint.clone(),
+        AddressHash::new([0u8; 16]),
     );
 
     // Inject cap + 5 Data frames; only MAX_PENDING_DATA_FRAMES should
@@ -483,6 +488,7 @@ async fn data_router_drains_buffered_frames_under_main_url_after_preflight() {
         state.clone(),
         hnd.clone(),
         endpoint.clone(),
+        AddressHash::new([0u8; 16]),
     );
 
     // Buffer a Data frame first.
@@ -516,6 +522,7 @@ async fn data_router_drains_buffered_frames_under_main_url_after_preflight() {
     let encoded_pf = encode_frame(
         &ReticulumFrame::Preflight {
             sender_main_identity: AddressHash::new([0xaa; 16]),
+            need_reply: false,
             payload: Bytes::from(inner),
         },
         1024,
@@ -557,6 +564,7 @@ async fn data_router_flips_preflight_state_to_ready() {
         state.clone(),
         hnd.clone(),
         endpoint.clone(),
+        AddressHash::new([0u8; 16]),
     );
 
     // Inject an incoming Preflight frame. The inner bytes must be a
@@ -574,6 +582,7 @@ async fn data_router_flips_preflight_state_to_ready() {
             // A's main identity (0xbb in this fixture — the link's
             // proven peer_identity_hash on B's side).
             sender_main_identity: AddressHash::new([0xbb; 16]),
+            need_reply: false,
             payload: Bytes::from(inner),
         },
         1024,
@@ -598,6 +607,16 @@ fn preflight_frame(
     sender_main_identity: AddressHash,
     body: &'static [u8],
 ) -> Bytes {
+    preflight_frame_with(sender_main_identity, body, false)
+}
+
+/// A preflight frame from `sender_main_identity` whose need-reply bit
+/// is `need_reply`.
+pub(super) fn preflight_frame_with(
+    sender_main_identity: AddressHash,
+    body: &'static [u8],
+    need_reply: bool,
+) -> Bytes {
     let inner = kitsune2_api::K2Proto {
         ty: kitsune2_api::K2WireType::Preflight as i32,
         data: Bytes::from_static(body),
@@ -608,6 +627,7 @@ fn preflight_frame(
     encode_frame(
         &ReticulumFrame::Preflight {
             sender_main_identity,
+            need_reply,
             payload: Bytes::from(inner),
         },
         1024,
@@ -644,6 +664,7 @@ async fn data_router_drops_oversize_agent_info_response() {
         state.clone(),
         hnd.clone(),
         endpoint.clone(),
+        AddressHash::new([0u8; 16]),
     );
 
     let (request_id, mut rx) = state.agent_info_requests.register(link.id());
@@ -709,6 +730,7 @@ async fn data_router_rejects_preflight_claiming_other_identity_on_proven_link()
         state.clone(),
         hnd.clone(),
         endpoint.clone(),
+        AddressHash::new([0u8; 16]),
     );
 
     // Peer A (0xaa) is linked and has completed its side of preflight.
@@ -812,6 +834,7 @@ async fn data_router_closes_link_when_preflight_is_rejected() {
         state.clone(),
         hnd.clone(),
         endpoint.clone(),
+        AddressHash::new([0u8; 16]),
     );
 
     let link = FakeLink::new(0x11, 0xbb, 0x77);
@@ -868,6 +891,7 @@ async fn data_router_accepts_matching_preflight_on_proven_link() {
         state.clone(),
         hnd.clone(),
         endpoint.clone(),
+        AddressHash::new([0u8; 16]),
     );
 
     let link = FakeLink::new(0x11, 0xaa, 0x77);
@@ -1173,6 +1197,7 @@ async fn send_over_link_routes_oversize_preflight_to_resource_on_lxmf_shape() {
     let encoded = encode_frame(
         &ReticulumFrame::Preflight {
             sender_main_identity: AddressHash::new([0xbb; 16]),
+            need_reply: false,
             payload: pf_payload,
         },
         1 << 20,
@@ -1188,8 +1213,8 @@ async fn send_over_link_routes_oversize_preflight_to_resource_on_lxmf_shape() {
     let calls = endpoint.resource_sends.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].1, encoded.as_ref());
-    // First byte is TAG_PREFLIGHT (0x00), preserved end-to-end.
-    assert_eq!(calls[0].1[0], 0x00);
+    // First byte is TAG_PREFLIGHT, preserved end-to-end.
+    assert_eq!(calls[0].1[0], crate::frame::TAG_PREFLIGHT);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1209,6 +1234,7 @@ async fn send_over_link_errors_on_oversize_preflight_without_resource_support()
     let encoded = encode_frame(
         &ReticulumFrame::Preflight {
             sender_main_identity: AddressHash::new([0xbb; 16]),
+            need_reply: false,
             payload: Bytes::from(vec![0xABu8; 600]),
         },
         1 << 20,
@@ -1255,6 +1281,7 @@ async fn data_router_reassembles_chunked_sequence() {
         state.clone(),
         hnd.clone(),
         endpoint.clone(),
+        AddressHash::new([0u8; 16]),
     );
 
     // Bring the peer to preflight-Ready by delivering an inbound
@@ -1270,6 +1297,7 @@ async fn data_router_reassembles_chunked_sequence() {
     let encoded_pf = encode_frame(
         &ReticulumFrame::Preflight {
             sender_main_identity: AddressHash::new([0xbb; 16]),
+            need_reply: false,
             payload: Bytes::from(preflight_k2proto),
         },
         1024,
@@ -1364,6 +1392,7 @@ async fn remove_link_clears_chunk_state() {
         state.clone(),
         hnd.clone(),
         endpoint.clone(),
+        AddressHash::new([0u8; 16]),
     );
     let one_of_two =
         crate::frame::encode_chunked_fragment(42, 0, 2, &[0x11u8; 100]);
@@ -1561,29 +1590,37 @@ async fn dial_completes_preflight_without_data() {
     // Room for a duplicate preflight or a stray data frame to land.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
+    // A's preflight asks for B's. If B sent its own before A's
+    // arrived, B's asks for A's too, and A answers once.
     let b_preflights = rec_b.recvd.lock().expect("poison").clone();
-    assert_eq!(b_preflights.len(), 1, "B should see one preflight");
-    assert_eq!(b_preflights[0].0, identity_hash_to_url(&a_hash).unwrap());
+    assert!(
+        (1..=2).contains(&b_preflights.len()),
+        "B should see one preflight, or two if the preflights crossed; saw {}",
+        b_preflights.len()
+    );
+    let a_url = identity_hash_to_url(&a_hash).unwrap();
+    assert!(b_preflights.iter().all(|(u, _)| u == &a_url));
     assert!(space_b.notifies.lock().expect("poison").is_empty());
 
-    // A sent its preflight and nothing else.
-    let check_a_sent_only_preflight = || {
+    // A sent its preflight (and maybe one answer) and nothing else.
+    let a_sent_only_preflights = || {
         let links = ep_a.links_issued.lock().expect("poison");
         assert_eq!(links.len(), 1, "dial should open exactly one link");
         let sent = links[0].sent.lock().expect("poison");
-        assert_eq!(sent.len(), 1, "dial should send only the preflight");
-        assert!(matches!(
-            crate::frame::decode_frame(&sent[0]).unwrap(),
+        assert!(sent.iter().all(|f| matches!(
+            crate::frame::decode_frame(f).unwrap(),
             ReticulumFrame::Preflight { .. }
-        ));
+        )));
+        sent.len()
     };
-    check_a_sent_only_preflight();
+    let a_sent = a_sent_only_preflights();
+    assert_eq!(a_sent, b_preflights.len());
 
     // A second dial reuses the link and its completed preflight.
     let outcome = tx_a.dial(alpha.clone(), b_url).await.unwrap();
     assert_eq!(outcome, kitsune2_api::DialOutcome::Connected);
-    check_a_sent_only_preflight();
-    assert_eq!(rec_b.recvd.lock().expect("poison").len(), 1);
+    assert_eq!(a_sent_only_preflights(), a_sent);
+    assert_eq!(rec_b.recvd.lock().expect("poison").len(), a_sent);
 }
 
 /// B's outbound link L1 to A is replaced in A's PeerState by A's
@@ -2202,6 +2239,7 @@ mod real_identity {
             state.clone(),
             hnd_b.clone(),
             ep_b.clone(),
+            b_hash,
         );
         let _hc = spawn_close_router(
             ep_b.recv_link_closures().await.unwrap(),

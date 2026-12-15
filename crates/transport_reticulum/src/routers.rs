@@ -14,8 +14,9 @@
 //! - [`spawn_data_router`] consumes the endpoint's resource-data stream.
 //!   Each incoming `(LinkId, Bytes)` is decoded as a `ReticulumFrame`
 //!   and dispatched: `Preflight` frames are validated via
-//!   `TxImpHnd::peer_connect` and flip the per-peer preflight state to
-//!   `Ready`; `Data` frames are handed to `TxImpHnd::recv_data` — but
+//!   `TxImpHnd::recv_data` and flip the per-peer preflight state to
+//!   `Ready`, and one that asks for a reply makes us send ours again;
+//!   `Data` frames are handed to `TxImpHnd::recv_data` — but
 //!   only once preflight is ready. Agent info request and response
 //!   frames ([`crate::agent_fetch`]) are handled here too, without the
 //!   preflight gate.
@@ -43,7 +44,7 @@ use kitsune2_api::{K2Error, K2Result, SpaceId, Timestamp, TxImpHnd, Url};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info, trace, warn};
 
 /// Periodic sweeper tick for dropping stale reassembly sequences.
@@ -507,7 +508,7 @@ pub(crate) async fn start_preflight(
     // have arrived, but we still need to send ours so the remote can
     // mark its own state Ready. `local_sent` only flips after the send
     // succeeds, so a failed send leaves the state retryable.
-    let Some(claim) = PreflightSendClaim::take(peer_state) else {
+    let Some((claim, need_reply)) = PreflightSendClaim::take(peer_state) else {
         trace!(?peer_url, "preflight already sent or in flight");
         return Ok(());
     };
@@ -515,6 +516,7 @@ pub(crate) async fn start_preflight(
     let preflight_bytes = handler.peer_connect(peer_url.clone()).await?;
     let frame = ReticulumFrame::Preflight {
         sender_main_identity: local_main_identity,
+        need_reply,
         payload: preflight_bytes,
     };
     let encoded = encode_frame(&frame, state.max_frame_bytes)?;
@@ -550,17 +552,21 @@ struct PreflightSendClaim<'a> {
 
 impl<'a> PreflightSendClaim<'a> {
     /// Take the claim, unless our preflight is sent already or another
-    /// caller holds the claim.
-    fn take(peer_state: &'a PeerState) -> Option<Self> {
+    /// caller holds the claim. Also returns whether the preflight must
+    /// ask for the peer's: it does while we have not received it.
+    fn take(peer_state: &'a PeerState) -> Option<(Self, bool)> {
         let mut pf = peer_state.preflight_state.lock().expect("poison");
         if pf.local_sent || pf.local_sending {
             return None;
         }
         pf.local_sending = true;
-        Some(Self {
-            peer_state,
-            completed: false,
-        })
+        Some((
+            Self {
+                peer_state,
+                completed: false,
+            },
+            !pf.remote_received,
+        ))
     }
 
     /// Mark the preflight sent and release the claim. Returns whether
@@ -794,16 +800,28 @@ impl ParkedFrames {
 /// registers the link, before any later frame for it. Parked frames
 /// never hold up frames for registered links.
 ///
-/// `endpoint` sends the responses to agent info requests.
+/// `endpoint` sends the responses to agent info requests and the
+/// preflights that answer a peer's "need reply" (see
+/// [`ReticulumFrame::Preflight`]). Those replies run as tasks owned by
+/// the router, so they end with it.
 pub(crate) fn spawn_data_router(
     mut rx: tokio::sync::mpsc::Receiver<(LinkId, Bytes)>,
     state: RouterState,
     handler: Arc<TxImpHnd>,
     endpoint: DynEndpoint,
+    local_main_identity: AddressHash,
 ) -> AbortHandle {
     tokio::spawn(async move {
         let mut parked = ParkedFrames::default();
+        let mut replies = JoinSet::new();
+        let ctx = DataRouterCtx {
+            state: &state,
+            handler: &handler,
+            endpoint: &endpoint,
+            local_main_identity,
+        };
         loop {
+            while replies.try_join_next().is_some() {}
             let next = if parked.is_empty() {
                 rx.recv().await
             } else {
@@ -813,8 +831,7 @@ pub(crate) fn spawn_data_router(
                         for (link_id, data) in
                             parked.take_ready(&state.link_registry)
                         {
-                            dispatch(&link_id, data, &state, &handler, &endpoint)
-                                .await;
+                            dispatch(&link_id, data, &ctx, &mut replies).await;
                         }
                         continue;
                     }
@@ -827,7 +844,7 @@ pub(crate) fn spawn_data_router(
             // a link's frames keep their order.
             if !parked.is_empty() {
                 for (id, frame) in parked.take_ready(&state.link_registry) {
-                    dispatch(&id, frame, &state, &handler, &endpoint).await;
+                    dispatch(&id, frame, &ctx, &mut replies).await;
                 }
             }
             let registered = state
@@ -836,7 +853,7 @@ pub(crate) fn spawn_data_router(
                 .expect("poison")
                 .contains_key(&link_id);
             if registered {
-                dispatch(&link_id, data, &state, &handler, &endpoint).await;
+                dispatch(&link_id, data, &ctx, &mut replies).await;
             } else {
                 trace!(
                     ?link_id,
@@ -850,16 +867,24 @@ pub(crate) fn spawn_data_router(
     .abort_handle()
 }
 
+/// What the data router passes to each frame it routes.
+struct DataRouterCtx<'a> {
+    state: &'a RouterState,
+    handler: &'a Arc<TxImpHnd>,
+    endpoint: &'a DynEndpoint,
+    local_main_identity: AddressHash,
+}
+
 /// Route one frame, logging a failure. Failures come from what the
 /// peer sent or from a send back to it, so they are logged at debug.
+/// Preflight replies are spawned into `replies`.
 async fn dispatch(
     link_id: &LinkId,
     data: Bytes,
-    state: &RouterState,
-    handler: &Arc<TxImpHnd>,
-    endpoint: &DynEndpoint,
+    ctx: &DataRouterCtx<'_>,
+    replies: &mut JoinSet<()>,
 ) {
-    if let Err(e) = route_data(link_id, data, state, handler, endpoint).await {
+    if let Err(e) = route_data(link_id, data, ctx, replies).await {
         debug!(?e, ?link_id, "data router: dispatch failed");
     }
 }
@@ -867,10 +892,15 @@ async fn dispatch(
 async fn route_data(
     link_id: &LinkId,
     data: Bytes,
-    state: &RouterState,
-    handler: &Arc<TxImpHnd>,
-    endpoint: &DynEndpoint,
+    ctx: &DataRouterCtx<'_>,
+    replies: &mut JoinSet<()>,
 ) -> kitsune2_api::K2Result<()> {
+    let DataRouterCtx {
+        state,
+        handler,
+        endpoint,
+        ..
+    } = *ctx;
     // The caller checked the registry, but the link may have been
     // removed since.
     let entry = state
@@ -921,6 +951,7 @@ async fn route_data(
     match frame {
         ReticulumFrame::Preflight {
             sender_main_identity,
+            need_reply,
             payload,
         } => {
             // The link proves who the peer is, and the PeerState is
@@ -938,6 +969,16 @@ async fn route_data(
             }
             let main_peer_url = peer_url;
             let ps = peer_state;
+            if !ps.admit_preflight(Instant::now()) {
+                debug!(
+                    peer_url = %main_peer_url,
+                    ?link_id,
+                    max = crate::peer_state::MAX_PREFLIGHTS_PER_WINDOW,
+                    window = ?crate::peer_state::PREFLIGHT_RATE_WINDOW,
+                    "[pf] too many preflights from the peer -- dropping"
+                );
+                return Ok(());
+            }
 
             if let Err(e) =
                 handler.recv_data(main_peer_url.clone(), payload).await
@@ -970,10 +1011,14 @@ async fn route_data(
                 local_sent = pf_after_recv.local_sent,
                 remote_received = pf_after_recv.remote_received,
                 ready = pf_after_recv.is_ready(),
+                need_reply,
                 "[pf] remote_received flipped true"
             );
             if newly_ready {
                 drain_pending_data(&main_peer_url, &ps, handler).await;
+            }
+            if need_reply {
+                reply_to_preflight(main_peer_url, entry.link, ps, ctx, replies);
             }
         }
         ReticulumFrame::Data(bytes) => {
@@ -1036,6 +1081,47 @@ async fn route_data(
         }
     }
     Ok(())
+}
+
+/// The peer asked for our preflight: it has not received it (it was
+/// lost, or the peer restarted). Clear `local_sent`, unless a send is in
+/// flight already, and send ours again on `link` in a task in
+/// `replies`. The reply asks for the peer's only if we lack it, which
+/// we do not, since the peer's preflight just arrived.
+fn reply_to_preflight(
+    peer_url: Url,
+    link: DynLink,
+    peer_state: Arc<PeerState>,
+    ctx: &DataRouterCtx<'_>,
+    replies: &mut JoinSet<()>,
+) {
+    {
+        let mut pf = peer_state.preflight_state.lock().expect("poison");
+        if pf.local_sending {
+            return;
+        }
+        pf.local_sent = false;
+    }
+    debug!(%peer_url, link_id = ?link.id(), "[pf] peer needs our preflight -- sending it again");
+    let state = ctx.state.clone();
+    let handler = ctx.handler.clone();
+    let endpoint = ctx.endpoint.clone();
+    let local_main_identity = ctx.local_main_identity;
+    replies.spawn(async move {
+        if let Err(e) = ensure_preflight_sent(
+            &peer_url,
+            local_main_identity,
+            &link,
+            &peer_state,
+            &handler,
+            &endpoint,
+            &state,
+        )
+        .await
+        {
+            debug!(?e, %peer_url, "[pf] preflight reply failed");
+        }
+    });
 }
 
 /// Reject a `Preflight` frame whose claimed main identity differs from

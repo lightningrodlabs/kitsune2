@@ -346,7 +346,7 @@ async fn preflight_over_mdu_roundtrip_a_to_b() {
         .unwrap();
 
     // 500-byte preflight payload per side. After K2Proto encoding plus
-    // `ReticulumFrame::Preflight`'s 1-byte tag + 16-byte identity
+    // `ReticulumFrame::Preflight`'s 1-byte tag + 1-byte flags + 16-byte identity
     // header, the wire frame is ~520 bytes — comfortably over the
     // 400-byte LXMF plaintext MDU, forcing the Resource path.
     let pf_from_a: Bytes = Bytes::from(vec![0xAAu8; 500]);
@@ -412,18 +412,26 @@ async fn preflight_over_mdu_roundtrip_a_to_b() {
     // fragment/reassemble/proof pipeline.
     let a_rx = h_a.incoming_preflight.lock().unwrap().clone();
     let b_rx = h_b.incoming_preflight.lock().unwrap().clone();
-    assert_eq!(
-        a_rx.len(),
-        1,
-        "A should have validated exactly one preflight"
+    // One preflight each way, plus at most one answer when the two
+    // preflights crossed and each asked for the other's.
+    assert!(
+        (1..=2).contains(&a_rx.len()),
+        "A should have validated one or two preflights, got {}",
+        a_rx.len()
     );
-    assert_eq!(
-        b_rx.len(),
-        1,
-        "B should have validated exactly one preflight"
+    assert!(
+        (1..=2).contains(&b_rx.len()),
+        "B should have validated one or two preflights, got {}",
+        b_rx.len()
     );
-    assert_eq!(a_rx[0], pf_from_b, "A must receive B's 500-byte preflight");
-    assert_eq!(b_rx[0], pf_from_a, "B must receive A's 500-byte preflight");
+    assert!(
+        a_rx.iter().all(|pf| pf == &pf_from_b),
+        "A must receive B's 500-byte preflight"
+    );
+    assert!(
+        b_rx.iter().all(|pf| pf == &pf_from_a),
+        "B must receive A's 500-byte preflight"
+    );
 
     // And the post-preflight data arrived.
     let notifies = space_b.notifies.lock().unwrap();
@@ -506,8 +514,14 @@ async fn inbound_peer_known_after_remote_identified_lxmf() {
     assert_eq!(notifies.len(), 1, "expected exactly one notify on B");
     assert_eq!(notifies[0].0, a_url, "B attributes the frame to A's URL");
 
+    // B prepares its preflight once, or twice if it answers A's
+    // request for it; always under A's main URL.
     let connects = h_b.peer_connects.lock().unwrap().clone();
-    assert_eq!(connects, vec![a_url.clone()], "B connects to A's main URL");
+    assert!(
+        (1..=2).contains(&connects.len())
+            && connects.iter().all(|u| u == &a_url),
+        "B connects to A's main URL: {connects:?}"
+    );
 
     let connected = trans_b.get_connected_peers().await.expect("peers");
     assert_eq!(connected, vec![a_url], "B lists A as its one peer");

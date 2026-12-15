@@ -7,10 +7,12 @@
 //!
 //! ```text
 //! Preflight Frame:
-//! +------+----------------------+------------+
-//! | 0x00 | main identity hash   | Preflight  |
-//! | 1 B  | 16 B                 | K2Proto    |
-//! +------+----------------------+------------+
+//! +------+-------+----------------------+------------+
+//! | 0x05 | flags | main identity hash   | Preflight  |
+//! | 1 B  | 1 B   | 16 B                 | K2Proto    |
+//! +------+-------+----------------------+------------+
+//! flags bit 0: need reply. Other bits are reserved: sent as 0,
+//! ignored on receive.
 //!
 //! Data Frame:
 //! +------+------+
@@ -38,6 +40,19 @@
 //! +------+---------------+--------------------+--------------------+
 //! ```
 //!
+//! The preflight frame's "need reply" bit is set when the sender has not
+//! received the receiver's preflight yet. The receiver then sends its
+//! own preflight again, even if it sent one before: the earlier one may
+//! have been lost, or the sender may have restarted. A reply carries the
+//! bit only if its sender still lacks the other side's preflight, so two
+//! peers cannot keep replying to each other.
+//!
+//! Tag `0x00` was the preflight frame without the flags byte. It is
+//! retired: [`decode_frame`] rejects it with an explicit error, and a
+//! decoder that predates `0x05` rejects the new frame as an unknown tag.
+//! Peers on the two framings cannot complete a preflight with each
+//! other, and each side logs why.
+//!
 //! The preflight frame carries the sender's **main** identity address
 //! hash (the one derived from their `PrivateIdentity`), the identity
 //! behind the URL kitsune2's `AgentInfoSigned.url` advertises. The
@@ -63,8 +78,15 @@ use crate::types::AddressHash;
 use bytes::Bytes;
 use kitsune2_api::{K2Error, K2Result};
 
+/// Tag byte of the retired preflight frame without a flags byte.
+const TAG_PREFLIGHT_V1: u8 = 0x00;
 /// Tag byte for preflight frames.
-const TAG_PREFLIGHT: u8 = 0x00;
+pub(crate) const TAG_PREFLIGHT: u8 = 0x05;
+/// Preflight flags bit: the sender has not received the receiver's
+/// preflight and asks for it.
+const PREFLIGHT_FLAG_NEED_REPLY: u8 = 0x01;
+/// Bytes before a preflight frame's payload: tag, flags, identity.
+const PREFLIGHT_HEADER_SIZE: usize = 1 + 1 + 16;
 /// Tag byte for data frames.
 pub(crate) const TAG_DATA: u8 = 0x01;
 /// Tag byte for one fragment of a chunked Data payload.
@@ -93,6 +115,9 @@ pub(crate) enum ReticulumFrame {
     /// the sender's `AgentInfoSigned.url`.
     Preflight {
         sender_main_identity: AddressHash,
+        /// The sender has not received our preflight yet: send ours
+        /// (again).
+        need_reply: bool,
         payload: Bytes,
     },
     /// Application data, sent whole in one packet.
@@ -132,9 +157,10 @@ pub(crate) fn encode_frame(
     match frame {
         ReticulumFrame::Preflight {
             sender_main_identity,
+            need_reply,
             payload,
         } => {
-            let total = 1 + 16 + payload.len();
+            let total = PREFLIGHT_HEADER_SIZE + payload.len();
             if total > max_frame_bytes {
                 return Err(K2Error::other(format!(
                     "Reticulum preflight frame too large: {total} > {max_frame_bytes}"
@@ -142,6 +168,11 @@ pub(crate) fn encode_frame(
             }
             let mut buf = Vec::with_capacity(total);
             buf.push(TAG_PREFLIGHT);
+            buf.push(if *need_reply {
+                PREFLIGHT_FLAG_NEED_REPLY
+            } else {
+                0
+            });
             buf.extend_from_slice(sender_main_identity.as_slice());
             buf.extend_from_slice(payload);
             Ok(Bytes::from(buf))
@@ -244,18 +275,23 @@ pub(crate) fn decode_frame(data: &[u8]) -> K2Result<ReticulumFrame> {
     let tag = data[0];
     match tag {
         TAG_PREFLIGHT => {
-            if data.len() < 1 + 16 {
+            if data.len() < PREFLIGHT_HEADER_SIZE {
                 return Err(K2Error::other(
                     "Reticulum preflight frame too short (missing identity)",
                 ));
             }
             let mut id_bytes = [0u8; 16];
-            id_bytes.copy_from_slice(&data[1..17]);
+            id_bytes.copy_from_slice(&data[2..PREFLIGHT_HEADER_SIZE]);
             Ok(ReticulumFrame::Preflight {
                 sender_main_identity: AddressHash::new(id_bytes),
-                payload: Bytes::copy_from_slice(&data[17..]),
+                need_reply: data[1] & PREFLIGHT_FLAG_NEED_REPLY != 0,
+                payload: Bytes::copy_from_slice(&data[PREFLIGHT_HEADER_SIZE..]),
             })
         }
+        TAG_PREFLIGHT_V1 => Err(K2Error::other(
+            "Retired Reticulum preflight frame (tag 0x00): the peer runs an \
+             older version of this transport",
+        )),
         TAG_DATA => {
             Ok(ReticulumFrame::Data(Bytes::copy_from_slice(&data[1..])))
         }
@@ -339,13 +375,50 @@ mod tests {
 
     #[test]
     fn round_trip_preflight() {
-        let original = ReticulumFrame::Preflight {
-            sender_main_identity: hash(0xAB),
-            payload: Bytes::from_static(b"hello preflight"),
-        };
-        let encoded = encode_frame(&original, 1024).unwrap();
-        let decoded = decode_frame(&encoded).unwrap();
-        assert_eq!(original, decoded);
+        for need_reply in [false, true] {
+            let original = ReticulumFrame::Preflight {
+                sender_main_identity: hash(0xAB),
+                need_reply,
+                payload: Bytes::from_static(b"hello preflight"),
+            };
+            let encoded = encode_frame(&original, 1024).unwrap();
+            assert_eq!(encoded[0], TAG_PREFLIGHT);
+            assert_eq!(encoded[1], u8::from(need_reply));
+            let decoded = decode_frame(&encoded).unwrap();
+            assert_eq!(original, decoded);
+        }
+    }
+
+    #[test]
+    fn preflight_reserved_flag_bits_are_ignored() {
+        let mut encoded = encode_frame(
+            &ReticulumFrame::Preflight {
+                sender_main_identity: hash(0xAB),
+                need_reply: false,
+                payload: Bytes::from_static(b"p"),
+            },
+            1024,
+        )
+        .unwrap()
+        .to_vec();
+        encoded[1] = 0xfe;
+        assert!(matches!(
+            decode_frame(&encoded).unwrap(),
+            ReticulumFrame::Preflight {
+                need_reply: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn retired_preflight_tag_is_rejected() {
+        // The old layout: tag 0x00, identity, payload.
+        let mut old = vec![TAG_PREFLIGHT_V1];
+        old.extend_from_slice(&[0xAB; 16]);
+        old.extend_from_slice(b"payload");
+        let err = decode_frame(&old).unwrap_err();
+        assert!(err.to_string().contains("Retired"), "{err}");
     }
 
     #[test]
@@ -376,19 +449,23 @@ mod tests {
     fn preflight_empty_payload() {
         let frame = ReticulumFrame::Preflight {
             sender_main_identity: hash(0xCD),
+            need_reply: true,
             payload: Bytes::new(),
         };
         let encoded = encode_frame(&frame, 1024).unwrap();
-        // tag (1) + identity (16) + empty payload.
-        assert_eq!(encoded.len(), 17);
+        // tag (1) + flags (1) + identity (16) + empty payload.
+        assert_eq!(encoded.len(), 18);
         let decoded = decode_frame(&encoded).unwrap();
         assert_eq!(frame, decoded);
     }
 
     #[test]
     fn preflight_short_frame_missing_identity() {
-        // Tag byte only — no room for the 16-byte identity.
+        // Tag and flags only — no room for the 16-byte identity.
         assert!(decode_frame(&[TAG_PREFLIGHT, 0x01]).is_err());
+        let mut short = vec![TAG_PREFLIGHT, 0x00];
+        short.extend_from_slice(&[0xAB; 15]);
+        assert!(decode_frame(&short).is_err());
     }
 
     #[test]

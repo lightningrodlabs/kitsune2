@@ -149,3 +149,177 @@ async fn send_waits_for_new_link_to_become_active() {
         .expect("send succeeds");
     assert_eq!(data_frames(&beta_link), 1);
 }
+
+fn preflights_sent(link: &FakeLink) -> usize {
+    link.sent
+        .lock()
+        .expect("poison")
+        .iter()
+        .filter(|f| {
+            matches!(decode_frame(f).unwrap(), ReticulumFrame::Preflight { .. })
+        })
+        .count()
+}
+
+/// Case A: A's preflight is lost and B's arrives. A is ready, B is not.
+/// B's preflight asks for A's, so A sends it again and B becomes ready,
+/// with no link closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_local_preflight_is_resent_when_peer_asks() {
+    let p = pair(&["alpha"], 5).await;
+    p.ep_a
+        .drop_next_preflights
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+
+    p.tx_a.dial(space("alpha"), p.b_url.clone()).await.unwrap();
+    wait_until("B to get A's preflight", || {
+        !p.rec_b.recvd.lock().expect("poison").is_empty()
+    })
+    .await;
+
+    // B is ready: its send to A completes.
+    p.tx_b
+        .send_space_notify(
+            p.a_url.clone(),
+            space("alpha"),
+            Bytes::from_static(b"b-ready"),
+        )
+        .await
+        .expect("B is ready");
+    let a_link = p.ep_a.links_issued.lock().expect("poison")[0].clone();
+    assert!(!*a_link.closed.lock().expect("poison"), "no link closed");
+    assert_eq!(preflights_sent(&a_link), 2, "lost one, then the reply");
+    assert!(p.rec_a.peer_disconnects.lock().expect("poison").is_empty());
+    assert!(p.rec_b.peer_disconnects.lock().expect("poison").is_empty());
+}
+
+/// Case B: B's preflight is lost and A's arrives. B is ready, A is not.
+/// A's preflight asks for B's, so B sends it again and A's dial
+/// completes, with no link closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_remote_preflight_is_resent_when_we_ask() {
+    let p = pair(&["alpha"], 5).await;
+    p.ep_b
+        .drop_next_preflights
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    // Hold A's link Pending, so B's preflight is sent (and lost) before
+    // A's goes out.
+    p.ep_a
+        .new_links_pending
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let tx_a = p.tx_a.clone();
+    let b_url = p.b_url.clone();
+    let dial =
+        tokio::spawn(async move { tx_a.dial(space("alpha"), b_url).await });
+    wait_until("A's link to open and B's preflight to be lost", || {
+        p.ep_a.links_issued.lock().expect("poison").len() == 1
+            && p.ep_b
+                .drop_next_preflights
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+    })
+    .await;
+    // Let B's send finish before A's preflight arrives.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let a_link = p.ep_a.links_issued.lock().expect("poison")[0].clone();
+    a_link.set_status(crate::destination::LinkStatus::Active);
+
+    tokio::time::timeout(Duration::from_secs(3), dial)
+        .await
+        .expect("A's dial completes before its preflight wait times out")
+        .unwrap()
+        .expect("A's dial succeeds");
+    assert!(!*a_link.closed.lock().expect("poison"), "no link closed");
+    assert!(p.rec_a.peer_disconnects.lock().expect("poison").is_empty());
+    assert!(p.rec_b.peer_disconnects.lock().expect("poison").is_empty());
+}
+
+/// Two peers that completed the exchange send no more preflights: a
+/// reply never asks for a reply, so the two cannot ping-pong.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ready_peers_exchange_no_further_preflights() {
+    let p = pair(&["alpha"], 5).await;
+    p.tx_a.dial(space("alpha"), p.b_url.clone()).await.unwrap();
+    wait_until("B to get A's preflight", || {
+        !p.rec_b.recvd.lock().expect("poison").is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let a_link = p.ep_a.links_issued.lock().expect("poison")[0].clone();
+    let counts = || {
+        (
+            p.rec_a.recvd.lock().expect("poison").len(),
+            p.rec_b.recvd.lock().expect("poison").len(),
+            preflights_sent(&a_link),
+        )
+    };
+    let before = counts();
+    assert!(before.0 <= 2 && before.1 <= 2, "{before:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(counts(), before, "no preflights after the exchange");
+}
+
+/// A peer that keeps sending preflights that ask for ours gets them
+/// verified and answered at most `MAX_PREFLIGHTS_PER_WINDOW` times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_preflights_are_rate_limited() {
+    use crate::peer_state::{MAX_PREFLIGHTS_PER_WINDOW, PeerState};
+    use crate::routers::{RegisteredLink, RouterState, spawn_data_router};
+
+    let endpoint = FakeEndpoint::new();
+    let (rec, hnd) = super::routers::mk_handler();
+    let state = RouterState::new(1024 * 1024, 5, 30);
+    let peer_hash = AddressHash::new([0xbb; 16]);
+    let peer_url = identity_hash_to_url(&peer_hash).unwrap();
+    let link = FakeLink::new(0x11, 0xbb, 0x77);
+    let peer_state = PeerState::new();
+    peer_state.insert_link(space("alpha"), link.clone());
+    state.link_registry.write().expect("poison").insert(
+        link.id(),
+        RegisteredLink {
+            peer_url: peer_url.clone(),
+            space_id: space("alpha"),
+            link: link.clone(),
+        },
+    );
+    state
+        .peer_states
+        .write()
+        .expect("poison")
+        .insert(peer_url, peer_state);
+
+    use crate::destination::{Endpoint, Link};
+    let _hd = spawn_data_router(
+        endpoint.recv_resource_data().await.unwrap(),
+        state.clone(),
+        hnd,
+        endpoint.clone(),
+        AddressHash::new([0xaa; 16]),
+    );
+    let sent = MAX_PREFLIGHTS_PER_WINDOW as usize * 3;
+    for _ in 0..sent {
+        endpoint
+            .inject_data(
+                link.id(),
+                super::routers::preflight_frame_with(peer_hash, b"pf", true),
+            )
+            .await;
+        // Let each reply finish, so a reply in flight does not absorb
+        // the next request.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(
+        rec.recvd.lock().expect("poison").len(),
+        MAX_PREFLIGHTS_PER_WINDOW as usize,
+        "only the admitted preflights are verified"
+    );
+    assert_eq!(
+        preflights_sent(&link),
+        MAX_PREFLIGHTS_PER_WINDOW as usize,
+        "one reply per admitted preflight"
+    );
+}

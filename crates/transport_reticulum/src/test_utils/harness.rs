@@ -66,6 +66,10 @@ pub(crate) struct FakeEndpoint {
     /// Links this endpoint opens with `link_to` start `Pending` while
     /// this is set, until the test sets them `Active`.
     pub(crate) new_links_pending: std::sync::atomic::AtomicBool,
+    /// The next this-many preflight frames sent from this endpoint's
+    /// ends of paired links are lost: recorded in `sent`, not
+    /// delivered.
+    pub(crate) drop_next_preflights: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl std::fmt::Debug for FakeEndpoint {
@@ -93,6 +97,9 @@ impl FakeEndpoint {
             pairing: Mutex::new(None),
             next_link_id: std::sync::atomic::AtomicU8::new(0x60),
             new_links_pending: std::sync::atomic::AtomicBool::new(false),
+            drop_next_preflights: Arc::new(
+                std::sync::atomic::AtomicUsize::new(0),
+            ),
         })
     }
 
@@ -231,9 +238,13 @@ impl Endpoint for FakeEndpoint {
             ours.set_status(initial_status);
             *ours.remote.lock().expect("poison") =
                 Some((Arc::downgrade(&remote), link_id));
+            *ours.drop_preflights.lock().expect("poison") =
+                Some(self.drop_next_preflights.clone());
             let theirs =
                 FakeLink::from_hashes(link_id, local_identity, remote_dest);
             *theirs.remote.lock().expect("poison") = Some((local, link_id));
+            *theirs.drop_preflights.lock().expect("poison") =
+                Some(remote.drop_next_preflights.clone());
             self.links_issued.lock().unwrap().push(ours.clone());
             return Box::pin(async move {
                 remote.inject_link(theirs as DynLink).await;
@@ -381,6 +392,9 @@ pub(crate) struct FakeLink {
     /// For a link issued between paired endpoints: the endpoint holding
     /// the other end, and the link id to deliver sent bytes under.
     remote: Mutex<Option<(Weak<FakeEndpoint>, LinkId)>>,
+    /// Counter of preflight frames to lose, shared with the endpoint
+    /// this end sends from.
+    drop_preflights: Mutex<Option<Arc<std::sync::atomic::AtomicUsize>>>,
 }
 
 impl std::fmt::Debug for FakeLink {
@@ -417,6 +431,7 @@ impl FakeLink {
             torn_down: Arc::new(Mutex::new(false)),
             closed: Arc::new(Mutex::new(false)),
             remote: Mutex::new(None),
+            drop_preflights: Mutex::new(None),
         })
     }
 
@@ -451,8 +466,25 @@ impl Link for FakeLink {
             .expect("poison")
             .as_ref()
             .and_then(|(ep, id)| Some((ep.upgrade()?, *id)));
+        let lost = bytes.first() == Some(&crate::frame::TAG_PREFLIGHT)
+            && self
+                .drop_preflights
+                .lock()
+                .expect("poison")
+                .as_ref()
+                .is_some_and(|n| {
+                    n.fetch_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |n| n.checked_sub(1),
+                    )
+                    .is_ok()
+                });
         Box::pin(async move {
             self.sent.lock().unwrap().push(bytes.clone());
+            if lost {
+                return Ok(());
+            }
             if let Some((ep, id)) = remote {
                 ep.inject_data(id, Bytes::from(bytes)).await;
             }

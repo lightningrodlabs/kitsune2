@@ -8,11 +8,23 @@ use bytes::Bytes;
 use kitsune2_api::SpaceId;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Upper bound on Data frames buffered per peer while waiting for the
 /// preflight handshake. Exceeding this is almost certainly a stuck peer
 /// (or a buggy remote) — drop excess and log rather than leaking memory.
 pub(crate) const MAX_PENDING_DATA_FRAMES: usize = 64;
+
+/// Most preflight frames handled per peer within
+/// [`PREFLIGHT_RATE_WINDOW`]. A preflight costs a `recv_data`
+/// verification and may cost a reply, so a peer that repeats them is
+/// cut off here. A legitimate peer sends one per exchange, plus one
+/// reply when the two preflights cross, plus one more after a restart
+/// or a lost frame.
+pub(crate) const MAX_PREFLIGHTS_PER_WINDOW: u32 = 4;
+
+/// Window of [`MAX_PREFLIGHTS_PER_WINDOW`].
+pub(crate) const PREFLIGHT_RATE_WINDOW: Duration = Duration::from_secs(10);
 
 /// Result of [`PeerState::insert_link`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +100,9 @@ pub(crate) struct PeerState {
     /// UNIX epoch seconds at which this PeerState was created. Surfaced
     /// via `dump_network_stats` as the connection's `opened_at_s`.
     pub opened_at_s: u64,
+    /// Start of the current preflight rate window, and the preflights
+    /// handled in it. Taken alone, never with another lock.
+    preflight_rate: Mutex<Option<(Instant, u32)>>,
 }
 
 impl PeerState {
@@ -102,7 +117,28 @@ impl PeerState {
             links: Mutex::new(HashMap::new()),
             pending_data: Mutex::new(VecDeque::new()),
             opened_at_s,
+            preflight_rate: Mutex::new(None),
         })
+    }
+
+    /// Count a preflight frame from the peer received at `now`. Returns
+    /// `false` if the peer is over [`MAX_PREFLIGHTS_PER_WINDOW`] in the
+    /// current [`PREFLIGHT_RATE_WINDOW`] and the frame must be dropped.
+    pub fn admit_preflight(&self, now: Instant) -> bool {
+        let mut rate = self.preflight_rate.lock().expect("poison");
+        match &mut *rate {
+            Some((start, count))
+                if now.saturating_duration_since(*start)
+                    < PREFLIGHT_RATE_WINDOW =>
+            {
+                if *count >= MAX_PREFLIGHTS_PER_WINDOW {
+                    return false;
+                }
+                *count += 1;
+            }
+            _ => *rate = Some((now, 1)),
+        }
+        true
     }
 
     /// Buffer a Data frame that arrived before preflight was ready.
@@ -311,6 +347,21 @@ mod tests {
         // After also receiving theirs: fully ready.
         state.preflight_state.lock().unwrap().remote_received = true;
         assert!(state.preflight_state.lock().unwrap().is_ready());
+    }
+
+    #[test]
+    fn preflight_rate_limit() {
+        let state = PeerState::new();
+        let t0 = Instant::now();
+        for _ in 0..MAX_PREFLIGHTS_PER_WINDOW {
+            assert!(state.admit_preflight(t0));
+        }
+        assert!(!state.admit_preflight(t0));
+        assert!(!state.admit_preflight(
+            t0 + PREFLIGHT_RATE_WINDOW - Duration::from_millis(1)
+        ));
+        // A new window admits again.
+        assert!(state.admit_preflight(t0 + PREFLIGHT_RATE_WINDOW));
     }
 
     #[test]
