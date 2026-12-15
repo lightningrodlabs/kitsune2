@@ -592,9 +592,12 @@ impl TxImp for ReticulumTransport {
 
     fn dial(&self, peer: Url) -> BoxFut<'_, K2Result<()>> {
         Box::pin(async move {
-            // Preflight runs once per peer, on its first link. If any
-            // link to the peer exists, the exchange has run or is in
-            // flight on it, so wait for it rather than open another.
+            // Preflight runs once per peer. If any link to the peer
+            // exists, the exchange has run or is in flight on it, so
+            // wait for it rather than open another. Our preflight may
+            // not have gone out (it failed, or was reset after a lost
+            // link): send it first, or nothing would make the peer
+            // ready.
             let existing = self
                 .router_state
                 .peer_states
@@ -603,8 +606,18 @@ impl TxImp for ReticulumTransport {
                 .get(&peer)
                 .cloned();
             if let Some(peer_state) = existing
-                && peer_state.link_count() > 0
+                && let Some(link) = peer_state.any_link()
             {
+                routers::ensure_preflight_sent(
+                    &peer,
+                    self.node.local_identity_hash(),
+                    &link,
+                    &peer_state,
+                    &self.handler,
+                    self.node.endpoint(),
+                    &self.router_state,
+                )
+                .await?;
                 return routers::wait_for_preflight_ready(
                     &peer_state,
                     std::time::Duration::from_secs(

@@ -441,7 +441,7 @@ async fn wait_active_or_close(
 /// preflight that failed (no local agent yet, a lost packet) is retried
 /// on the next send instead of leaving the peer stuck. Only one caller
 /// per peer sends at a time; see [`start_preflight`].
-async fn ensure_preflight_sent(
+pub(crate) async fn ensure_preflight_sent(
     peer_url: &Url,
     local_main_identity: AddressHash,
     link: &DynLink,

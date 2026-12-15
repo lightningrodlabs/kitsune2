@@ -524,3 +524,78 @@ async fn link_opened_while_last_link_closes_lands_in_live_peer_state() {
     );
     assert_eq!(live.get_link(&space("alpha")).unwrap().id(), alpha.id());
 }
+
+/// B holds a link from A, has A's preflight, but could not send its own
+/// (no local agent yet). Once B's agent joins, `TxImp::dial` to A over
+/// that link sends B's preflight instead of waiting for a readiness
+/// that nothing would bring.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dial_over_existing_link_sends_missing_preflight() {
+    let ep_a = FakeEndpoint::new();
+    let ep_b = FakeEndpoint::new();
+    let a_hash = AddressHash::new([0xa8; 16]);
+    let b_identity = crate::test_utils::fake_identity();
+    let b_hash = b_identity.address_hash;
+    let config = crate::ReticulumTransportConfig {
+        connect_timeout_s: 1,
+        ..Default::default()
+    };
+    let node_a = crate::node::ReticulumNode::new(ep_a.clone(), a_hash);
+    let node_b = crate::node::ReticulumNode::new(ep_b.clone(), b_hash);
+    let (rec_a, _) = super::routers::mk_handler();
+    let (rec_b, _) = super::routers::mk_handler();
+    let tx_a = crate::create_reticulum_transport(
+        config.clone(),
+        rec_a,
+        node_a.clone(),
+    )
+    .await
+    .unwrap();
+    // B's `TxImp`, to call its `dial` directly.
+    let hnd_b = kitsune2_api::TxImpHnd::new(rec_b.clone());
+    let imp_b =
+        crate::ReticulumTransport::create(config, hnd_b.clone(), node_b)
+            .await
+            .unwrap();
+    let tx_b = kitsune2_api::DefaultTransport::create(&hnd_b, imp_b.clone());
+    FakeEndpoint::pair(&ep_a, a_hash, &ep_b, b_hash);
+
+    tx_a.register_space_handler(
+        space("alpha"),
+        Arc::new(RecordingSpaceHandler::default()),
+    );
+    let space_b = Arc::new(super::routers::JoinLaterSpaceHandler::default());
+    tx_b.register_space_handler(space("alpha"), space_b.clone());
+    wait_until("both space destinations", || {
+        ep_a.destinations_added.lock().expect("poison").len() == 1
+            && ep_b.destinations_added.lock().expect("poison").len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    ep_a.inject_announce(crate::test_utils::fake_announce(
+        crate::types::DestinationName::new("kitsune2", "alpha"),
+        b_identity,
+    ));
+    wait_until("B's identity in A's cache", || {
+        node_a.get_peer_identity(&b_hash).is_some()
+    })
+    .await;
+
+    // A's send opens the link; B accepts A's preflight but cannot send
+    // its own.
+    let b_url = identity_hash_to_url(&b_hash).unwrap();
+    let first = tx_a
+        .send_space_notify(b_url, space("alpha"), Bytes::from_static(b"x"))
+        .await;
+    assert!(first.is_err(), "B cannot preflight before its agent joins");
+    assert_eq!(rec_b.recvd.lock().expect("poison").len(), 1);
+
+    space_b
+        .has_agents
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let a_url = identity_hash_to_url(&a_hash).unwrap();
+    imp_b
+        .dial(a_url)
+        .await
+        .expect("B's dial over its link to A completes");
+}

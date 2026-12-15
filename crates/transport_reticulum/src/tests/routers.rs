@@ -1809,8 +1809,8 @@ async fn send_uses_inbound_link_before_peer_announce() {
 /// join later: until `has_agents` is set, `TxImpHnd::peer_connect`
 /// fails with `NoLocalAgentsDuringPreflight`.
 #[derive(Debug, Default)]
-struct JoinLaterSpaceHandler {
-    has_agents: std::sync::atomic::AtomicBool,
+pub(super) struct JoinLaterSpaceHandler {
+    pub(super) has_agents: std::sync::atomic::AtomicBool,
     notifies: Mutex<Vec<(Url, Bytes)>>,
 }
 
