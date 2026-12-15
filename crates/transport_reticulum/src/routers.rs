@@ -36,7 +36,7 @@ use crate::chunking::{
 use crate::destination::{DynEndpoint, DynLink, LinkId, LinkStatus};
 use crate::frame::{ReticulumFrame, decode_frame, encode_frame};
 use crate::node::ReticulumNode;
-use crate::peer_state::{LinkRemoval, PeerState};
+use crate::peer_state::{LinkRemoval, PeerState, PendingBudget};
 use crate::types::AddressHash;
 use crate::url::{identity_hash_to_url, url_to_identity_hash};
 use bytes::Bytes;
@@ -101,6 +101,8 @@ pub(crate) struct RouterState {
     pub local_agent_infos: LocalAgentInfos,
     /// Our agent info fetches waiting for a response.
     pub agent_info_requests: PendingAgentInfoRequests,
+    /// Bytes of Data frames buffered before preflight, across peers.
+    pub pending_budget: PendingBudget,
 }
 
 impl RouterState {
@@ -122,6 +124,7 @@ impl RouterState {
             recv_chunk_states: Arc::new(RwLock::new(HashMap::new())),
             local_agent_infos: Arc::new(RwLock::new(HashMap::new())),
             agent_info_requests: PendingAgentInfoRequests::default(),
+            pending_budget: PendingBudget::default(),
         }
     }
 
@@ -216,7 +219,9 @@ async fn route_new_link(
         let exists = states.contains_key(&peer_url);
         let entry = states
             .entry(peer_url.clone())
-            .or_insert_with(PeerState::new)
+            .or_insert_with(|| {
+                PeerState::with_pending_budget(state.pending_budget.clone())
+            })
             .clone();
         (entry, !exists)
     };
@@ -341,7 +346,9 @@ pub(crate) async fn ensure_link(
         let exists = states.contains_key(remote_url);
         let entry = states
             .entry(remote_url.clone())
-            .or_insert_with(PeerState::new)
+            .or_insert_with(|| {
+                PeerState::with_pending_budget(state.pending_budget.clone())
+            })
             .clone();
         (entry, !exists)
     };
@@ -727,22 +734,43 @@ pub(crate) const MAX_PARKED_FRAMES_PER_LINK: usize = 16;
 /// Most unregistered links with parked frames.
 pub(crate) const MAX_PARKED_LINKS: usize = 64;
 
+/// Most bytes parked for one unregistered link. A frame of the default
+/// `max_frame_bytes` (1 MiB) fits.
+pub(crate) const MAX_PARKED_BYTES_PER_LINK: usize = 1024 * 1024;
+
+/// Most bytes parked across all unregistered links.
+pub(crate) const MAX_PARKED_BYTES_TOTAL: usize = 8 * 1024 * 1024;
+
 /// Frames for links the links router has not registered yet, held
 /// without blocking frames for other links.
 #[derive(Default)]
-struct ParkedFrames {
-    /// Per link: when its first frame was parked, and its frames in
-    /// arrival order.
-    links: HashMap<LinkId, (Instant, Vec<Bytes>)>,
+pub(crate) struct ParkedFrames {
+    /// Per link: its parked frames.
+    links: HashMap<LinkId, ParkedLink>,
+    /// Bytes parked across all links.
+    bytes: usize,
+}
+
+/// The frames parked for one link.
+struct ParkedLink {
+    /// When the first frame was parked.
+    since: Instant,
+    /// The frames, in arrival order.
+    frames: Vec<Bytes>,
+    /// Bytes in `frames`.
+    bytes: usize,
+    /// A frame was dropped for this link; drop all later ones too, so
+    /// the parked frames stay a prefix of what arrived.
+    full: bool,
 }
 
 impl ParkedFrames {
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.links.is_empty()
     }
 
     /// Park `data` for `link_id`. Drops it if a cap is hit.
-    fn park(&mut self, link_id: LinkId, data: Bytes) {
+    pub(crate) fn park(&mut self, link_id: LinkId, data: Bytes) {
         if !self.links.contains_key(&link_id)
             && self.links.len() >= MAX_PARKED_LINKS
         {
@@ -752,41 +780,59 @@ impl ParkedFrames {
             );
             return;
         }
-        let (_, frames) = self
-            .links
-            .entry(link_id)
-            .or_insert_with(|| (Instant::now(), Vec::new()));
-        if frames.len() >= MAX_PARKED_FRAMES_PER_LINK {
+        let total = self.bytes;
+        let parked = self.links.entry(link_id).or_insert_with(|| ParkedLink {
+            since: Instant::now(),
+            frames: Vec::new(),
+            bytes: 0,
+            full: false,
+        });
+        if parked.full
+            || parked.frames.len() >= MAX_PARKED_FRAMES_PER_LINK
+            || parked.bytes + data.len() > MAX_PARKED_BYTES_PER_LINK
+            || total + data.len() > MAX_PARKED_BYTES_TOTAL
+        {
+            parked.full = true;
             debug!(
                 ?link_id,
-                "data router: too many frames for an unregistered link -- dropping"
+                len = data.len(),
+                "data router: parking cap hit for an unregistered link -- dropping"
             );
             return;
         }
-        frames.push(data);
+        parked.bytes += data.len();
+        self.bytes += data.len();
+        parked.frames.push(data);
     }
 
     /// Take the frames of every parked link that is now registered,
     /// and drop those of links parked longer than
     /// [`UNREGISTERED_LINK_GRACE`].
-    fn take_ready(&mut self, registry: &LinkRegistry) -> Vec<(LinkId, Bytes)> {
+    pub(crate) fn take_ready(
+        &mut self,
+        registry: &LinkRegistry,
+    ) -> Vec<(LinkId, Bytes)> {
         let mut ready = Vec::new();
+        let mut released = 0;
         let reg = registry.read().expect("poison");
-        self.links.retain(|link_id, (since, frames)| {
+        self.links.retain(|link_id, parked| {
             if reg.contains_key(link_id) {
-                ready.extend(frames.drain(..).map(|f| (*link_id, f)));
+                released += parked.bytes;
+                ready.extend(parked.frames.drain(..).map(|f| (*link_id, f)));
                 return false;
             }
-            if since.elapsed() >= UNREGISTERED_LINK_GRACE {
+            if parked.since.elapsed() >= UNREGISTERED_LINK_GRACE {
                 debug!(
                     ?link_id,
-                    dropped = frames.len(),
+                    dropped = parked.frames.len(),
                     "data router: link still unregistered -- dropping its frames"
                 );
+                released += parked.bytes;
                 return false;
             }
             true
         });
+        self.bytes -= released;
         ready
     }
 }
@@ -1203,8 +1249,7 @@ async fn dispatch_data_frame(
         } else {
             debug!(
                 ?peer_url,
-                cap = crate::peer_state::MAX_PENDING_DATA_FRAMES,
-                "pending-data cap hit -- dropping frame"
+                "pending-data cap (frames or bytes) hit -- dropping frame"
             );
         }
         return Ok(());

@@ -7,6 +7,7 @@ use crate::destination::{DynLink, LinkId};
 use bytes::Bytes;
 use kitsune2_api::SpaceId;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,47 @@ use std::time::{Duration, Instant};
 /// preflight handshake. Exceeding this is almost certainly a stuck peer
 /// (or a buggy remote) — drop excess and log rather than leaking memory.
 pub(crate) const MAX_PENDING_DATA_FRAMES: usize = 64;
+
+/// Most bytes of Data frames buffered per peer while waiting for the
+/// preflight handshake. A frame of the default `max_frame_bytes`
+/// (1 MiB) fits.
+pub(crate) const MAX_PENDING_DATA_BYTES_PER_PEER: usize = 1024 * 1024;
+
+/// Most bytes of Data frames buffered across all peers while waiting
+/// for the preflight handshake.
+pub(crate) const MAX_PENDING_DATA_BYTES_TOTAL: usize = 16 * 1024 * 1024;
+
+/// Bytes buffered in `pending_data` across every peer that shares the
+/// budget, held against [`MAX_PENDING_DATA_BYTES_TOTAL`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PendingBudget(Arc<AtomicUsize>);
+
+impl PendingBudget {
+    /// Reserve `n` bytes. Returns `false`, reserving nothing, if that
+    /// would go over [`MAX_PENDING_DATA_BYTES_TOTAL`].
+    fn try_reserve(&self, n: usize) -> bool {
+        self.0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                used.checked_add(n)
+                    .filter(|&total| total <= MAX_PENDING_DATA_BYTES_TOTAL)
+            })
+            .is_ok()
+    }
+
+    /// Give back `n` reserved bytes.
+    fn release(&self, n: usize) {
+        let _ =
+            self.0
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                    Some(used.saturating_sub(n))
+                });
+    }
+
+    /// Bytes reserved now.
+    pub fn used(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
 
 /// Most preflight frames handled per peer within
 /// [`PREFLIGHT_RATE_WINDOW`]. A preflight costs a `recv_data`
@@ -103,11 +145,31 @@ pub(crate) struct PeerState {
     /// Start of the current preflight rate window, and the preflights
     /// handled in it. Taken alone, never with another lock.
     preflight_rate: Mutex<Option<(Instant, u32)>>,
+    /// The budget `pending_data` is counted against.
+    pending_budget: PendingBudget,
+}
+
+impl Drop for PeerState {
+    fn drop(&mut self) {
+        let held: usize = self
+            .pending_data
+            .get_mut()
+            .map(|q| q.iter().map(Bytes::len).sum())
+            .unwrap_or(0);
+        self.pending_budget.release(held);
+    }
 }
 
 impl PeerState {
-    /// Create a new PeerState with no links and no preflight.
+    /// Create a new PeerState with no links and no preflight, and a
+    /// pending-data budget of its own.
     pub fn new() -> Arc<Self> {
+        Self::with_pending_budget(PendingBudget::default())
+    }
+
+    /// Like [`Self::new`], counting `pending_data` against the shared
+    /// `pending_budget`.
+    pub fn with_pending_budget(pending_budget: PendingBudget) -> Arc<Self> {
         let opened_at_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -118,6 +180,7 @@ impl PeerState {
             pending_data: Mutex::new(VecDeque::new()),
             opened_at_s,
             preflight_rate: Mutex::new(None),
+            pending_budget,
         })
     }
 
@@ -142,11 +205,20 @@ impl PeerState {
     }
 
     /// Buffer a Data frame that arrived before preflight was ready.
-    /// Returns `true` if the frame was queued, `false` if the cap
-    /// ([`MAX_PENDING_DATA_FRAMES`]) was hit and the caller should drop + warn.
+    /// Returns `true` if the frame was queued, `false` if a cap
+    /// ([`MAX_PENDING_DATA_FRAMES`], [`MAX_PENDING_DATA_BYTES_PER_PEER`],
+    /// [`MAX_PENDING_DATA_BYTES_TOTAL`]) was hit and the caller should
+    /// drop it.
     pub fn push_pending(&self, data: Bytes) -> bool {
         let mut q = self.pending_data.lock().expect("poison");
         if q.len() >= MAX_PENDING_DATA_FRAMES {
+            return false;
+        }
+        let held: usize = q.iter().map(Bytes::len).sum();
+        if held + data.len() > MAX_PENDING_DATA_BYTES_PER_PEER {
+            return false;
+        }
+        if !self.pending_budget.try_reserve(data.len()) {
             return false;
         }
         q.push_back(data);
@@ -155,7 +227,9 @@ impl PeerState {
 
     /// Drain all pending Data frames. Called once preflight becomes ready.
     pub fn drain_pending(&self) -> VecDeque<Bytes> {
-        std::mem::take(&mut *self.pending_data.lock().expect("poison"))
+        let q = std::mem::take(&mut *self.pending_data.lock().expect("poison"));
+        self.pending_budget.release(q.iter().map(Bytes::len).sum());
+        q
     }
 
     /// Insert a link for a given space. A link already in that space's
