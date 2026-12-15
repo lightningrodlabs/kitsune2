@@ -4342,6 +4342,7 @@ dependencies = [
 [[package]]
 name = "reticulum"
 version = "0.1.0"
+source = "git+https://github.com/lightningrodlabs/Reticulum-rs?rev=758f78b519dabe2659443f34e09aa0a120d344c6#758f78b519dabe2659443f34e09aa0a120d344c6"
 dependencies = [
  "log",
  "rand_core 0.6.4",
@@ -4356,6 +4357,7 @@ dependencies = [
 [[package]]
 name = "reticulum-core"
 version = "0.1.0"
+source = "git+https://github.com/lightningrodlabs/Reticulum-rs?rev=758f78b519dabe2659443f34e09aa0a120d344c6#758f78b519dabe2659443f34e09aa0a120d344c6"
 dependencies = [
  "aes",
  "cbc",
@@ -4373,6 +4375,7 @@ dependencies = [
 [[package]]
 name = "reticulum-rs-core"
 version = "0.17.0"
+source = "git+https://github.com/lightningrodlabs/LXMF-rs?rev=8492050bb565c408bd7ced6848abfb44b738f93a#8492050bb565c408bd7ced6848abfb44b738f93a"
 dependencies = [
  "aes",
  "atomicwrites",
@@ -4393,6 +4396,7 @@ dependencies = [
 [[package]]
 name = "reticulum-rs-transport"
 version = "0.17.0"
+source = "git+https://github.com/lightningrodlabs/LXMF-rs?rev=8492050bb565c408bd7ced6848abfb44b738f93a#8492050bb565c408bd7ced6848abfb44b738f93a"
 dependencies = [
  "aes",
  "base64 0.22.1",
