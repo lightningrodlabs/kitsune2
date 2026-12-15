@@ -70,6 +70,9 @@ pub(crate) struct FakeEndpoint {
     /// ends of paired links are lost: recorded in `sent`, not
     /// delivered.
     pub(crate) drop_next_preflights: Arc<std::sync::atomic::AtomicUsize>,
+    /// While set, an unpaired `link_to` takes a permit from this
+    /// semaphore before it returns, so a test can hold it open.
+    pub(crate) link_to_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 impl std::fmt::Debug for FakeEndpoint {
@@ -100,6 +103,7 @@ impl FakeEndpoint {
             drop_next_preflights: Arc::new(
                 std::sync::atomic::AtomicUsize::new(0),
             ),
+            link_to_gate: Mutex::new(None),
         })
     }
 
@@ -259,7 +263,13 @@ impl Endpoint for FakeEndpoint {
         let link = FakeLink::new(0x55, peer_byte, 0x77);
         link.set_status(initial_status);
         self.links_issued.lock().unwrap().push(link.clone());
-        Box::pin(async move { Ok(link as DynLink) })
+        let gate = self.link_to_gate.lock().expect("poison").clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.acquire().await.expect("gate closed").forget();
+            }
+            Ok(link as DynLink)
+        })
     }
 
     fn send_packet(&self, _packet: &[u8]) -> BoxFut<'_, K2Result<()>> {

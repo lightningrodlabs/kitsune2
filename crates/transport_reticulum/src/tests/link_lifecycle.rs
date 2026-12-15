@@ -467,3 +467,60 @@ async fn transport_unregister_space_closes_its_links() {
     .await;
     assert_eq!(p.rec_a.peer_disconnects.lock().expect("poison").len(), 1);
 }
+
+/// While a link to the peer is being opened, the peer's last other
+/// link closes and its `PeerState` is dropped. The new link must land
+/// in the `PeerState` the map holds, not in the dropped one, or the
+/// data router cannot find the peer for its frames.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_opened_while_last_link_closes_lands_in_live_peer_state() {
+    let fx = Arc::new(router_fixture());
+    let beta: crate::destination::DynLink = FakeLink::new(0x22, 0xbb, 0x77);
+    let old = crate::peer_state::PeerState::new();
+    old.insert_link(space("beta"), beta.clone());
+    fx.state.link_registry.write().expect("poison").insert(
+        beta.id(),
+        crate::routers::RegisteredLink {
+            peer_url: fx.peer_url.clone(),
+            space_id: space("beta"),
+            link: beta.clone(),
+        },
+    );
+    fx.state
+        .peer_states
+        .write()
+        .expect("poison")
+        .insert(fx.peer_url.clone(), old);
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *fx.endpoint.link_to_gate.lock().expect("poison") = Some(gate.clone());
+    let opener = {
+        let fx = fx.clone();
+        tokio::spawn(async move {
+            crate::routers::ensure_link(
+                &fx.node,
+                &fx.handler,
+                &fx.state,
+                &fx.peer_url,
+                &space("alpha"),
+            )
+            .await
+        })
+    };
+    wait_until("link_to to start", || {
+        fx.endpoint.links_issued.lock().expect("poison").len() == 1
+    })
+    .await;
+
+    crate::routers::remove_link(&beta.id(), None, &fx.state, &fx.handler).await;
+    assert_eq!(fx.rec.peer_disconnects.lock().expect("poison").len(), 1);
+    gate.add_permits(1);
+    let (alpha, returned) = opener.await.unwrap().unwrap();
+
+    let live = fx.peer_state().expect("the peer has a PeerState");
+    assert!(
+        Arc::ptr_eq(&live, &returned),
+        "ensure_link returns the PeerState the map holds"
+    );
+    assert_eq!(live.get_link(&space("alpha")).unwrap().id(), alpha.id());
+}

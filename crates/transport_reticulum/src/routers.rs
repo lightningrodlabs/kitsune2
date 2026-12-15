@@ -234,52 +234,7 @@ async fn route_new_link(
         }
     };
 
-    // Insert into PeerState.
-    let (peer_state, created_new) = {
-        let mut states = state.peer_states.write().expect("poison");
-        let exists = states.contains_key(&peer_url);
-        let entry = states
-            .entry(peer_url.clone())
-            .or_insert_with(|| {
-                PeerState::with_pending_budget(state.pending_budget.clone())
-            })
-            .clone();
-        (entry, !exists)
-    };
-    if created_new {
-        info!(%peer_url, "[pf] PeerState created (inbound)");
-    }
-    let insert = peer_state.insert_link(space_id.clone(), link.clone());
-    let first_link = insert.first_link;
-    let link_count = peer_state.link_count();
-    if let Some(replaced) = insert.replaced {
-        debug!(
-            %peer_url,
-            ?space_id,
-            ?replaced,
-            link_id = ?link.id(),
-            "inbound link replaces the peer's link for this space"
-        );
-    }
-
-    // Index the link so the data router can find (peer, space) fast.
-    state.link_registry.write().expect("poison").insert(
-        link.id(),
-        RegisteredLink {
-            peer_url: peer_url.clone(),
-            space_id: space_id.clone(),
-            link: link.clone(),
-        },
-    );
-
-    info!(
-        %peer_url,
-        ?space_id,
-        link_id = ?link.id(),
-        first_link,
-        link_count,
-        "[pf] inbound link registered"
-    );
+    let peer_state = attach_link(state, &peer_url, &space_id, link, "inbound");
 
     // Run the preflight if ours has not gone out yet: on the peer's
     // first link, or because an earlier attempt failed (for example
@@ -361,74 +316,16 @@ pub(crate) async fn ensure_link(
         }
     };
 
-    // Get (or create) an outbound link for this (peer, space).
-    let (peer_state, created_new) = {
-        let mut states = state.peer_states.write().expect("poison");
-        let exists = states.contains_key(remote_url);
-        let entry = states
-            .entry(remote_url.clone())
-            .or_insert_with(|| {
-                PeerState::with_pending_budget(state.pending_budget.clone())
-            })
-            .clone();
-        (entry, !exists)
-    };
-    if created_new {
-        info!(%remote_url, "[pf] PeerState created (outbound)");
-    }
-
-    if let Some(link) = peer_state.get_link(space_id) {
-        wait_active_or_close(remote_url, &link, state, handler).await?;
-        ensure_preflight_sent(
-            remote_url,
-            node.local_identity_hash(),
-            &link,
-            &peer_state,
-            handler,
-            node.endpoint(),
-            state,
-        )
-        .await?;
-        return Ok((link, peer_state));
-    }
-
-    // Open a new link to this peer's per-space destination.
+    // Open a new link to this peer's per-space destination. A
+    // concurrent caller or inbound link may fill the slot meanwhile;
+    // the newer link then replaces it.
     let space_hash = crate::hex_encode_space(space_id);
     let link = node
         .endpoint()
         .link_to(peer_identity, "kitsune2".to_string(), space_hash)
         .await?;
-
-    // `get_link` was empty just now, but a concurrent inbound link may
-    // have filled the slot since.
-    let insert = peer_state.insert_link(space_id.clone(), link.clone());
-    let first_link = insert.first_link;
-    let link_count = peer_state.link_count();
-    if let Some(replaced) = insert.replaced {
-        debug!(
-            %remote_url,
-            ?space_id,
-            ?replaced,
-            link_id = ?link.id(),
-            "outbound link replaces the peer's link for this space"
-        );
-    }
-    info!(
-        %remote_url,
-        ?space_id,
-        link_id = ?link.id(),
-        first_link,
-        link_count,
-        "[pf] outbound link registered"
-    );
-    state.link_registry.write().expect("poison").insert(
-        link.id(),
-        RegisteredLink {
-            peer_url: remote_url.clone(),
-            space_id: space_id.clone(),
-            link: link.clone(),
-        },
-    );
+    let peer_state =
+        attach_link(state, remote_url, space_id, &link, "outbound");
 
     wait_active_or_close(remote_url, &link, state, handler).await?;
     ensure_preflight_sent(
@@ -442,6 +339,69 @@ pub(crate) async fn ensure_link(
     )
     .await?;
     Ok((link, peer_state))
+}
+
+/// Put `link` in the slot of `space_id` in the peer's `PeerState`,
+/// creating the `PeerState` if the map has none, and index the link in
+/// the registry. Returns the `PeerState`.
+///
+/// The map lookup and the insert happen under the `peer_states` write
+/// lock, under which [`remove_link`] also drops a `PeerState` that has
+/// no links left. So the link never lands in a `PeerState` that was
+/// just dropped from the map, where the routers could not find it.
+fn attach_link(
+    state: &RouterState,
+    peer_url: &Url,
+    space_id: &SpaceId,
+    link: &DynLink,
+    direction: &'static str,
+) -> Arc<PeerState> {
+    let (peer_state, created_new, insert, link_count) = {
+        let mut states = state.peer_states.write().expect("poison");
+        let exists = states.contains_key(peer_url);
+        let peer_state = states
+            .entry(peer_url.clone())
+            .or_insert_with(|| {
+                PeerState::with_pending_budget(state.pending_budget.clone())
+            })
+            .clone();
+        let insert = peer_state.insert_link(space_id.clone(), link.clone());
+        let link_count = peer_state.link_count();
+        (peer_state, !exists, insert, link_count)
+    };
+    if created_new {
+        info!(%peer_url, direction, "[pf] PeerState created");
+    }
+    if let Some(replaced) = insert.replaced {
+        debug!(
+            %peer_url,
+            ?space_id,
+            ?replaced,
+            link_id = ?link.id(),
+            direction,
+            "link replaces the peer's link for this space"
+        );
+    }
+
+    // Index the link so the data router can find (peer, space) fast.
+    state.link_registry.write().expect("poison").insert(
+        link.id(),
+        RegisteredLink {
+            peer_url: peer_url.clone(),
+            space_id: space_id.clone(),
+            link: link.clone(),
+        },
+    );
+    info!(
+        %peer_url,
+        ?space_id,
+        link_id = ?link.id(),
+        first_link = insert.first_link,
+        link_count,
+        direction,
+        "[pf] link registered"
+    );
+    peer_state
 }
 
 /// Wait up to `connect_timeout_s` for `link` to become `Active`.
@@ -1319,7 +1279,7 @@ fn remove_link_now(
         None => return,
     };
 
-    let (last_link, drop_peer, remaining_count) = {
+    let (peer_state, last_link, remaining_count) = {
         let states = state.peer_states.read().expect("poison");
         match states.get(&peer_url) {
             Some(ps) => match ps.remove_link(&space_id, link_id) {
@@ -1327,8 +1287,7 @@ fn remove_link_now(
                     if !last_link {
                         reset_unready_local_preflight(&peer_url, ps);
                     }
-                    let count = ps.link_count();
-                    (last_link, count == 0, count)
+                    (ps.clone(), last_link, ps.link_count())
                 }
                 LinkRemoval::NotInSlot => {
                     debug!(
@@ -1353,10 +1312,30 @@ fn remove_link_now(
         "[pf] link removed"
     );
 
-    if last_link && drop_peer {
-        state.peer_states.write().expect("poison").remove(&peer_url);
+    if !last_link {
+        return;
+    }
+    // The read lock was released: a link may have been attached since
+    // (see `attach_link`), or the PeerState replaced. Drop it only if
+    // the map still holds this one, still empty.
+    let dropped = {
+        let mut states = state.peer_states.write().expect("poison");
+        let still_empty = states.get(&peer_url).is_some_and(|cur| {
+            Arc::ptr_eq(cur, &peer_state) && cur.link_count() == 0
+        });
+        if still_empty {
+            states.remove(&peer_url);
+        }
+        still_empty
+    };
+    if dropped {
         info!(%peer_url, "[pf] PeerState dropped (last link closed)");
         handler.peer_disconnect(peer_url, reason);
+    } else {
+        debug!(
+            %peer_url,
+            "[pf] a link was attached after the last one closed -- PeerState kept"
+        );
     }
 }
 
