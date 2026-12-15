@@ -368,3 +368,64 @@ async fn closing_link_of_ready_peer_keeps_preflight_state() {
     spawn_ensure_link(&fx, "beta").await.unwrap().unwrap();
     assert_eq!(beta.started(), 0, "no preflight for a ready peer");
 }
+
+/// The links router registers each new link at once. A preflight send
+/// that blocks on one link does not hold up the next link's
+/// registration, which the data router's parking grace depends on. The
+/// send runs in a task the router owns, so it ends with the router.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn links_router_does_not_wait_for_a_preflight_send() {
+    use crate::destination::Endpoint;
+    let endpoint = FakeEndpoint::new();
+    let (_rec, handler) = mk_handler();
+    let state = RouterState::new(1024 * 1024, 5, 30);
+    state.register_dest(AddressHash::new([0x77; 16]), space("alpha"));
+    let router = crate::routers::spawn_links_router(
+        endpoint.recv_links().await.unwrap(),
+        state.clone(),
+        handler,
+        endpoint.clone(),
+        AddressHash::new([0xaa; 16]),
+    );
+
+    let slow = GatedLink::new(0x11, 0xbb);
+    endpoint.inject_link(slow.clone()).await;
+    wait_for_started(&slow, 1).await;
+
+    let next = crate::test_utils::harness::FakeLink::new(0x21, 0xcc, 0x77);
+    endpoint.inject_link(next.clone()).await;
+    let start = std::time::Instant::now();
+    while !state
+        .link_registry
+        .read()
+        .expect("poison")
+        .contains_key(&next.id())
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "the second link waits for the first link's preflight send"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Stopping the router stops the send it spawned, which releases
+    // the claim.
+    let slow_url = identity_hash_to_url(&AddressHash::new([0xbb; 16])).unwrap();
+    let slow_state = state
+        .peer_states
+        .read()
+        .expect("poison")
+        .get(&slow_url)
+        .cloned()
+        .unwrap();
+    router.abort();
+    super::routers::wait_until("the spawned send to end", || {
+        !slow_state
+            .preflight_state
+            .lock()
+            .expect("poison")
+            .local_sending
+    })
+    .await;
+    assert_eq!(slow.preflights_sent(), 0);
+}

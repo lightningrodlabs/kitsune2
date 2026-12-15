@@ -175,6 +175,11 @@ pub(crate) fn unregister_space(
 
 /// Spawn the inbound-link router. Returns an abort handle the caller
 /// must retain for the life of the transport.
+///
+/// Each link is registered at once, so the data router finds it within
+/// its parking grace ([`UNREGISTERED_LINK_GRACE`]). The network work a
+/// link needs (our preflight, or closing a link we cannot route) runs
+/// in tasks the router owns: aborting the router aborts them.
 pub(crate) fn spawn_links_router(
     mut rx: tokio::sync::mpsc::Receiver<DynLink>,
     state: RouterState,
@@ -183,27 +188,33 @@ pub(crate) fn spawn_links_router(
     local_main_identity: AddressHash,
 ) -> AbortHandle {
     tokio::spawn(async move {
-        while let Some(link) = rx.recv().await {
+        let mut tasks = JoinSet::new();
+        loop {
+            while tasks.try_join_next().is_some() {}
+            let Some(link) = rx.recv().await else {
+                break;
+            };
             route_new_link(
-                &link,
+                link,
                 &state,
                 &handler,
                 &endpoint,
                 local_main_identity,
-            )
-            .await;
+                &mut tasks,
+            );
         }
         debug!("links router: channel closed");
     })
     .abort_handle()
 }
 
-async fn route_new_link(
-    link: &DynLink,
+fn route_new_link(
+    link: DynLink,
     state: &RouterState,
     handler: &Arc<TxImpHnd>,
     endpoint: &DynEndpoint,
     local_main_identity: AddressHash,
+    tasks: &mut JoinSet<()>,
 ) {
     // Map the local destination hash back to a SpaceId.
     let local_dest = link.local_destination_hash();
@@ -219,9 +230,11 @@ async fn route_new_link(
             link_id = ?link.id(),
             "inbound link for unknown local destination -- closing"
         );
-        if let Err(e) = link.close().await {
-            debug!(?e, link_id = ?link.id(), "closing link failed");
-        }
+        tasks.spawn(async move {
+            if let Err(e) = link.close().await {
+                debug!(?e, link_id = ?link.id(), "closing link failed");
+            }
+        });
         return;
     };
 
@@ -234,24 +247,30 @@ async fn route_new_link(
         }
     };
 
-    let peer_state = attach_link(state, &peer_url, &space_id, link, "inbound");
+    let peer_state = attach_link(state, &peer_url, &space_id, &link, "inbound");
 
     // Run the preflight if ours has not gone out yet: on the peer's
     // first link, or because an earlier attempt failed (for example
-    // before a local agent joined).
-    if let Err(e) = ensure_preflight_sent(
-        &peer_url,
-        local_main_identity,
-        link,
-        &peer_state,
-        handler,
-        endpoint,
-        state,
-    )
-    .await
-    {
-        debug!(?e, %peer_url, "inbound preflight failed");
-    }
+    // before a local agent joined). The send claim makes this safe to
+    // run beside any other sender.
+    let state = state.clone();
+    let handler = handler.clone();
+    let endpoint = endpoint.clone();
+    tasks.spawn(async move {
+        if let Err(e) = ensure_preflight_sent(
+            &peer_url,
+            local_main_identity,
+            &link,
+            &peer_state,
+            &handler,
+            &endpoint,
+            &state,
+        )
+        .await
+        {
+            debug!(?e, %peer_url, "inbound preflight failed");
+        }
+    });
 }
 
 /// Get the link to `remote_url` for `space_id`, opening it if there is
