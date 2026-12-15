@@ -114,3 +114,29 @@ fn parked_frames_global_byte_cap() {
     parked.park(ids[0], full.clone());
     assert_eq!(parked.take_ready(&registry_with(&ids)).len(), 1);
 }
+
+/// The links router can register a link between the data router's
+/// `take_ready` and its check of the new frame's link. The new frame
+/// must then go out after the link's parked frames, not before them.
+#[test]
+fn frame_for_link_registered_after_take_ready_keeps_order() {
+    let link = AddressHash::new([0x11; 16]);
+    let mut parked = ParkedFrames::default();
+    parked.park(link, Bytes::from_static(b"first"));
+
+    // `take_ready` ran before the registration: nothing released.
+    assert!(parked.take_ready(&registry_with(&[])).is_empty());
+
+    // The link is registered now, and its next frame arrives.
+    let out = parked.admit(
+        link,
+        Bytes::from_static(b"second"),
+        &registry_with(&[link]),
+    );
+    let frames: Vec<_> = out.iter().map(|(_, f)| f.clone()).collect();
+    assert_eq!(
+        frames,
+        vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")]
+    );
+    assert!(parked.is_empty());
+}

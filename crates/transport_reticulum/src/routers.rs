@@ -786,6 +786,37 @@ impl ParkedFrames {
         parked.frames.push(data);
     }
 
+    /// Route a new frame for `link_id`, after [`Self::take_ready`] ran:
+    /// returns the frames to dispatch now, in order. A frame for an
+    /// unregistered link is parked.
+    ///
+    /// The links router may have registered the link since
+    /// `take_ready` ran. If frames for it are still parked, the new
+    /// frame is parked behind them and the parked frames are taken
+    /// again, so the link's frames keep their order.
+    pub(crate) fn admit(
+        &mut self,
+        link_id: LinkId,
+        data: Bytes,
+        registry: &LinkRegistry,
+    ) -> Vec<(LinkId, Bytes)> {
+        if self.links.contains_key(&link_id) {
+            self.park(link_id, data);
+            return self.take_ready(registry);
+        }
+        let registered =
+            registry.read().expect("poison").contains_key(&link_id);
+        if registered {
+            return vec![(link_id, data)];
+        }
+        trace!(
+            ?link_id,
+            "data router: link not yet registered -- parking frame"
+        );
+        self.park(link_id, data);
+        Vec::new()
+    }
+
     /// Take the frames of every parked link that is now registered,
     /// and drop those of links parked longer than
     /// [`UNREGISTERED_LINK_GRACE`].
@@ -874,19 +905,9 @@ pub(crate) fn spawn_data_router(
                     dispatch(&id, frame, &ctx, &mut replies).await;
                 }
             }
-            let registered = state
-                .link_registry
-                .read()
-                .expect("poison")
-                .contains_key(&link_id);
-            if registered {
-                dispatch(&link_id, data, &ctx, &mut replies).await;
-            } else {
-                trace!(
-                    ?link_id,
-                    "data router: link not yet registered -- parking frame"
-                );
-                parked.park(link_id, data);
+            for (id, frame) in parked.admit(link_id, data, &state.link_registry)
+            {
+                dispatch(&id, frame, &ctx, &mut replies).await;
             }
         }
         debug!("data router: channel closed");
