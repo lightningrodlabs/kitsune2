@@ -148,17 +148,20 @@ impl SpaceEntry {
         self.announced.record_removed(fullname);
     }
 
-    /// Dial every announced peer that `connected` does not list and whose
-    /// schedule allows a dial this round.
+    /// Dial every announced peer whose schedule allows a dial this round,
+    /// unless `connected` lists it and a dial of this space already reached
+    /// it. A peer connected for another reason (it shares another space
+    /// with this node, or it dialled first) is still dialled once: the dial
+    /// reuses the connection, and it is what tells the space about the peer.
     pub fn reconcile(&self, connected: &HashSet<Url>) {
         if !self.is_dialable() || self.announced.is_empty() {
             return;
         }
         for url in self.announced.due_urls() {
-            if connected.contains(&url) {
+            if connected.contains(&url) && self.announced.was_dialed(&url) {
                 continue;
             }
-            trace!(%url, space = ?self.space_id, "mdns: announced peer not connected, redialling");
+            trace!(%url, space = ?self.space_id, "mdns: announced peer not dialled or not connected, dialling");
             // A URL that found no free slot is skipped, not queued, and
             // the ones after it are still tried: map order must not
             // decide which peers ever get a slot.
@@ -268,6 +271,29 @@ mod tests {
         entry.reconcile_from_transport().await;
         assert_eq!(entry.dials_in_flight(), 0, "nothing was started");
         assert!(dials.lock().unwrap().is_empty());
+    }
+
+    /// A peer can be connected before this space ever dials it: it shares
+    /// another space with this node, or it dialled first. The space only
+    /// hears of a peer through a dial of its own, so one is still owed.
+    #[tokio::test]
+    async fn a_connected_peer_this_space_never_dialled_is_dialled_once() {
+        let (tx, dials) = recording_transport(vec![url(PEER_A)]);
+        let entry = entry(tx, 4);
+
+        // Heard before the space could dial, so the first dial is skipped.
+        entry.record_resolved("r1", url(PEER_A));
+        assert!(dials.lock().unwrap().is_empty());
+        entry.advertise(&url(SELF_URL)).unwrap();
+
+        entry.reconcile_from_transport().await;
+        assert_eq!(wait_for_dials(&dials, 1).await, vec![url(PEER_A)]);
+        wait_until(|| entry.dials_in_flight() == 0).await;
+
+        // Dialled and connected: nothing more is owed.
+        entry.reconcile_from_transport().await;
+        assert_eq!(entry.dials_in_flight(), 0, "nothing was started");
+        assert_eq!(dials.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

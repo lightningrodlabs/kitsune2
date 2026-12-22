@@ -16,6 +16,7 @@ enum Track {
     PreflightRecv,
     AreBlocked(Url),
     UngrantedDropped(Url),
+    Dialed(Url),
 }
 
 type G = Box<dyn Fn(Url) -> K2Result<bytes::Bytes> + 'static + Send + Sync>;
@@ -108,6 +109,10 @@ impl TxSpaceHandler for TrackHnd {
             .unwrap()
             .push(Track::UngrantedDropped(peer));
     }
+
+    fn peer_dialed(&self, peer: Url) {
+        self.track.lock().unwrap().push(Track::Dialed(peer));
+    }
 }
 
 impl TxModuleHandler for TrackHnd {
@@ -187,6 +192,19 @@ impl TrackHnd {
     }
 
     /// Check that the access module was *not* told about a dropped message.
+    /// The peers this space was told were dialled for it.
+    pub fn dialed(&self) -> Vec<Url> {
+        self.track
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|t| match t {
+                Track::Dialed(url) => Some(url.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn check_no_ungranted_dropped(&self) {
         let track = self.track.lock().unwrap();
         if track
@@ -934,11 +952,13 @@ async fn dial_to_a_blocked_peer_opens_no_connection() {
         .blocked_message_counts;
     assert_eq!(counts[&u2][&TEST_SPACE_ID].outgoing, 1);
     h1.check_no_ungranted_dropped();
+    assert!(h1.dialed().is_empty());
 }
 
 /// A peer with no grant yet is dialled: the connection is what the access
 /// module needs to negotiate one. The dial is not reported as a dropped
-/// message, so it triggers no challenge of its own.
+/// message. It is reported to the space it was made for as a dialled peer,
+/// which is what gives the access module a peer to challenge.
 #[tokio::test(flavor = "multi_thread")]
 async fn dial_to_an_ungranted_peer_connects() {
     let h1 = TrackHnd::new();
@@ -963,4 +983,5 @@ async fn dial_to_an_ungranted_peer_connects() {
             .is_empty()
     );
     h1.check_no_ungranted_dropped();
+    assert_eq!(h1.dialed(), vec![u2]);
 }

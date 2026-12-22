@@ -573,6 +573,73 @@ async fn an_unanswered_exchange_times_out_and_backs_off() {
     assert_eq!(backoff, Duration::from_millis(20_000));
 }
 
+/// A config whose timeout and backoffs are short enough to watch several
+/// retries go by.
+fn quick_retry_config() -> CoreHelloConfig {
+    CoreHelloConfig {
+        exchange_timeout_ms: 20,
+        retry_backoff_min_ms: 10,
+        retry_backoff_max_ms: 80,
+        ..Default::default()
+    }
+}
+
+/// A peer that never answers and that the peer store does not name is given
+/// up on once its backoff has reached the ceiling. Nothing says such a peer
+/// is in this space, so retrying it without end would keep naming the space
+/// to it for as long as this node runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_peer_the_peer_store_does_not_name_is_given_up_on() {
+    let a = Node::new_with(
+        URL_A,
+        CoreSpaceSecretConfig::default(),
+        quick_retry_config(),
+    )
+    .await;
+    let peer_url = Url::from_str(URL_B).unwrap();
+
+    a.hello.inner.initiate(peer_url.clone(), false).await;
+
+    kitsune2_test_utils::iter_check!(5000, 10, {
+        if a.hello.inner.state.lock().unwrap().is_empty() {
+            break;
+        }
+    });
+
+    // It was retried on the way there, and is not challenged again after.
+    assert!(
+        a.transport.take().len() > 1,
+        "the peer must be retried first"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(a.transport.take().is_empty());
+}
+
+/// A silent peer that the peer store still names is retried for as long as
+/// it is named: its agent info is its claim to be in this space.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_peer_the_peer_store_names_keeps_being_retried() {
+    let a = Node::new_with(
+        URL_A,
+        CoreSpaceSecretConfig::default(),
+        quick_retry_config(),
+    )
+    .await;
+    let peer_url = Url::from_str(URL_B).unwrap();
+    store_peer(&a, &peer_url).await;
+
+    a.hello.inner.initiate(peer_url.clone(), false).await;
+
+    // Well past the point at which an unnamed peer is given up on.
+    let mut challenges = 0;
+    kitsune2_test_utils::iter_check!(5000, 10, {
+        challenges += a.transport.take().len();
+        if challenges >= 8 {
+            break;
+        }
+    });
+}
+
 /// A fresh agent info for a peer we could not reach clears the backoff, which
 /// is how an unresponsive peer is retried as soon as it shows signs of life.
 #[tokio::test(flavor = "multi_thread")]
@@ -616,6 +683,35 @@ async fn concurrent_exchanges_are_capped() {
 
     assert_eq!(a.transport.take().len(), 2);
     assert_eq!(a.hello.inner.state.lock().unwrap().len(), 2);
+}
+
+/// A dialled peer that finds every exchange slot taken is challenged once a
+/// slot frees. Discovery does not dial a connected peer again, so nothing
+/// else would name it a second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialed_peer_that_hits_the_cap_is_challenged_later() {
+    let config = CoreHelloConfig {
+        exchange_timeout_ms: 40,
+        retry_backoff_min_ms: 20,
+        retry_backoff_max_ms: 60_000,
+        max_concurrent_exchanges: 1,
+    };
+    let a =
+        Node::new_with(URL_A, CoreSpaceSecretConfig::default(), config).await;
+    let busy_url = Url::from_str(URL_B).unwrap();
+    let dialed_url = Url::from_str(URL_C).unwrap();
+
+    // The one slot is taken.
+    a.hello.inner.initiate(busy_url.clone(), false).await;
+    assert_eq!(a.transport.take().len(), 1);
+
+    a.hello.notify_peer_dialed(dialed_url.clone());
+
+    kitsune2_test_utils::iter_check!(5000, 10, {
+        if a.transport.take().iter().any(|(url, _)| url == &dialed_url) {
+            break;
+        }
+    });
 }
 
 /// An explicitly blocked peer is never challenged and never answered, even
@@ -728,18 +824,16 @@ async fn a_url_without_a_peer_id_is_abandoned() {
     assert!(a.hello.inner.state.lock().unwrap().is_empty());
 }
 
-/// The join trigger challenges everyone in the peer store and everyone we are
-/// connected to, which is the case a new URL never arrives for.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_join_trigger_challenges_stored_and_connected_peers() {
-    let a = Node::new(URL_A).await;
-    let stored_url = Url::from_str(URL_B).unwrap();
-    let connected_url = Url::from_str(URL_C).unwrap();
-
-    a.peer_store
+/// Put a peer in the node's peer store and leave it unchallenged.
+///
+/// The insert itself triggers a challenge, through the peer update listener.
+/// That exchange is awaited and then abandoned without penalty, so that what
+/// a test sees afterwards is the doing of the trigger under test.
+async fn store_peer(node: &Node, peer_url: &Url) {
+    node.peer_store
         .insert(vec![
             AgentBuilder {
-                url: Some(Some(stored_url.clone())),
+                url: Some(Some(peer_url.clone())),
                 space_id: Some(TEST_SPACE_ID),
                 ..Default::default()
             }
@@ -747,24 +841,46 @@ async fn the_join_trigger_challenges_stored_and_connected_peers() {
         ])
         .await
         .unwrap();
+    assert!(
+        await_challenge(node, peer_url).await,
+        "a newly stored peer must be challenged"
+    );
+    node.hello.inner.forget(peer_url);
+}
+
+/// The join trigger challenges everyone in the space's peer store, and nobody
+/// else. A peer we merely hold a connection to may share some other space
+/// with us and not this one, and an initiate would tell it this space's id.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_join_trigger_challenges_stored_peers_and_not_connected_ones() {
+    let a = Node::new(URL_A).await;
+    let stored_url = Url::from_str(URL_B).unwrap();
+    let connected_url = Url::from_str(URL_C).unwrap();
+
+    store_peer(&a, &stored_url).await;
     a.transport
         .connected
         .lock()
         .unwrap()
         .push(connected_url.clone());
-    // The peer store insert grants the stored peer through the access state's
-    // own listener, so clear that to see the challenge the sweep produces.
-    a.transport.take();
-    a.access_state
-        .remove_access_decision(stored_url.clone())
-        .unwrap();
 
     a.hello.inner.sweep().await;
 
     let challenged: Vec<_> =
         a.transport.take().into_iter().map(|(url, _)| url).collect();
-    assert!(challenged.contains(&stored_url));
-    assert!(challenged.contains(&connected_url));
+    assert_eq!(challenged, vec![stored_url]);
+}
+
+/// A peer that discovery dialled for this space is challenged, although
+/// nothing about it is in the peer store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialed_peer_is_challenged() {
+    let a = Node::new(URL_A).await;
+    let peer_url = Url::from_str(URL_B).unwrap();
+
+    a.hello.notify_peer_dialed(peer_url.clone());
+
+    assert!(await_challenge(&a, &peer_url).await);
 }
 
 /// The gossip-starvation sweep challenges the peers we know of, but not more
@@ -774,7 +890,7 @@ async fn the_join_trigger_challenges_stored_and_connected_peers() {
 async fn the_starvation_sweep_is_rate_limited() {
     let a = Node::new(URL_A).await;
     let peer_url = Url::from_str(URL_B).unwrap();
-    a.transport.connected.lock().unwrap().push(peer_url.clone());
+    store_peer(&a, &peer_url).await;
 
     // Gossip reports starvation. The peer is unknown, so it gets challenged.
     a.hello.sweep();
@@ -796,15 +912,12 @@ async fn the_starvation_sweep_is_rate_limited() {
 async fn the_starvation_sweep_respects_the_per_url_backoff() {
     let a = Node::new(URL_A).await;
     let peer_url = Url::from_str(URL_B).unwrap();
-    a.transport.connected.lock().unwrap().push(peer_url.clone());
+    store_peer(&a, &peer_url).await;
 
     // An exchange with this peer has failed, so it is waiting out a backoff.
     a.hello.inner.initiate(peer_url.clone(), false).await;
     a.transport.take();
     a.hello.inner.fail(&peer_url);
-
-    // Wind the sweep interval back so only the backoff is in the way.
-    *a.hello.inner.last_sweep.lock().expect("poison") = None;
 
     a.hello.sweep();
     let challenged = await_challenge(&a, &peer_url).await;
@@ -824,134 +937,6 @@ async fn await_challenge(node: &Node, peer_url: &Url) -> bool {
         }
     }
     false
-}
-
-/// A transport that cannot list its connections is tolerated: the sweep still
-/// challenges the peers it found in the peer store.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_join_trigger_tolerates_a_transport_without_connection_listing() {
-    #[derive(Debug)]
-    struct NoListing(Arc<StubTransport>);
-
-    impl Transport for NoListing {
-        fn register_space_handler(
-            &self,
-            space_id: SpaceId,
-            handler: DynTxSpaceHandler,
-        ) -> Option<Url> {
-            self.0.register_space_handler(space_id, handler)
-        }
-        fn register_module_handler(
-            &self,
-            space_id: SpaceId,
-            module: String,
-            handler: DynTxModuleHandler,
-        ) {
-            self.0.register_module_handler(space_id, module, handler)
-        }
-        fn disconnect(
-            &self,
-            peer: Url,
-            reason: Option<String>,
-        ) -> BoxFut<'_, ()> {
-            self.0.disconnect(peer, reason)
-        }
-        fn send_space_notify(
-            &self,
-            peer: Url,
-            space_id: SpaceId,
-            data: Bytes,
-        ) -> BoxFut<'_, K2Result<()>> {
-            self.0.send_space_notify(peer, space_id, data)
-        }
-        fn dial(
-            &self,
-            space_id: SpaceId,
-            peer: Url,
-        ) -> BoxFut<'_, K2Result<DialOutcome>> {
-            self.0.dial(space_id, peer)
-        }
-        fn send_module(
-            &self,
-            peer: Url,
-            space_id: SpaceId,
-            module: String,
-            data: Bytes,
-        ) -> BoxFut<'_, K2Result<()>> {
-            self.0.send_module(peer, space_id, module, data)
-        }
-        fn get_connected_peers(&self) -> BoxFut<'_, K2Result<Vec<Url>>> {
-            Box::pin(async { Err(K2Error::other("not implemented")) })
-        }
-        fn unregister_space(&self, space_id: SpaceId) -> BoxFut<'_, ()> {
-            self.0.unregister_space(space_id)
-        }
-        fn dump_network_stats(
-            &self,
-        ) -> BoxFut<'_, K2Result<ApiTransportStats>> {
-            self.0.dump_network_stats()
-        }
-    }
-
-    let stub = Arc::new(StubTransport::default());
-    let transport: DynTransport = Arc::new(NoListing(stub.clone()));
-    let url = Url::from_str(URL_A).unwrap();
-    let blocks = Arc::new(MemBlocks::default());
-    let known_peers = Arc::new(CoreKnownPeers::default());
-    let peer_store: DynPeerStore = Arc::new(MemPeerStore::new(
-        MemPeerStoreConfig::default(),
-        blocks.clone(),
-        known_peers.clone(),
-    ));
-    let access_state: DynPeerAccessState = Arc::new(
-        CorePeerAccessState::new(known_peers, blocks, &peer_store).unwrap(),
-    );
-
-    let hello = CoreHello::create(
-        CoreHelloConfig::default(),
-        TEST_SPACE_ID,
-        Arc::new(Ed25519Verifier),
-        Arc::new(
-            CoreSpaceSecret::new(
-                CoreSpaceSecretConfig::default(),
-                TEST_SPACE_ID,
-            )
-            .unwrap(),
-        ),
-        peer_store.clone(),
-        local_agent_store().await,
-        access_state.clone(),
-        transport.clone(),
-        {
-            let url = url.clone();
-            Arc::new(move || Some(url.clone()))
-        },
-    )
-    .await
-    .unwrap();
-
-    let stored_url = Url::from_str(URL_B).unwrap();
-    peer_store
-        .insert(vec![
-            AgentBuilder {
-                url: Some(Some(stored_url.clone())),
-                space_id: Some(TEST_SPACE_ID),
-                ..Default::default()
-            }
-            .build(Ed25519LocalAgent::default()),
-        ])
-        .await
-        .unwrap();
-    stub.take();
-    access_state
-        .remove_access_decision(stored_url.clone())
-        .unwrap();
-
-    hello.inner.sweep().await;
-
-    let challenged: Vec<_> =
-        stub.take().into_iter().map(|(url, _)| url).collect();
-    assert_eq!(challenged, vec![stored_url]);
 }
 
 /// An initiate that never arrived does not deadlock the pair.

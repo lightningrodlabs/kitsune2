@@ -325,6 +325,18 @@ impl Announcements {
         self.records.lock().expect("poison").due()
     }
 
+    /// Whether a dial of this space toward `url` has connected. That is the
+    /// only way the space hears of the peer, so a connection the transport
+    /// holds for some other reason does not stand in for it.
+    pub fn was_dialed(&self, url: &Url) -> bool {
+        self.records
+            .lock()
+            .expect("poison")
+            .urls
+            .get(url)
+            .is_some_and(|state| state.connected)
+    }
+
     /// Start a dial toward `url` in its own task, if `url` is still worth
     /// one and a slot is free. Returns whether a dial was started; a peer
     /// that found every slot taken is not queued.

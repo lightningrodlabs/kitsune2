@@ -62,7 +62,7 @@ T_i = "k2-hello-proof-v1" ‖ proto_ver ‖ nonce_i ‖ nonce_r ‖ peer_id_i �
 
 An ungranted URL stays untrusted but stops being a dead end: dropping its message now triggers an exchange rather than ending there. Hellos are initiated:
 
-- when a **local agent joins a space** ("I'm new here"): initiated with all currently connected peers and everything already in the peer store (this is the Moss multi-cell case)
+- when a **local agent joins a space** ("I'm new here"): initiated with all currently connected peers and everything already in the peer store (this is the Moss multi-cell case). **Deviation, 2026-12-22:** the implementation challenges the peer store only, not connected peers; see `hello-pok-access.md` §4.
 - when a **new agent info is added to the peer store** ("they're new here", e.g. via bootstrap or mDNS) — in the sharded case, only for peers whose arc overlaps ours
 - when an **incoming non-hello message from an ungranted URL is dropped** ("one of us forgot"): grant state is lossy and asymmetric, and this heals the pair (rate-limited, and never for explicitly blocked peers)
 - on **gossip initiation with no eligible peers** ("both of us forgot"): every other trigger is event-driven, and in symmetric grant loss no events occur — gossip's timer is the only thing still firing

@@ -187,8 +187,19 @@ Transport contract:
 
 Hello exchanges are initiated:
 
-- when a **local agent joins a space** — toward all currently connected peers and
-  all URLs already in the space's peer store (this is the Moss multi-cell case);
+- when a **local agent joins a space** — toward all URLs already in the space's
+  peer store. **Deviation, 2026-12-22:** this originally also said "toward all
+  currently connected peers" (the Moss multi-cell case). The implementation no
+  longer does that. A node's connections are shared by all its spaces, and an
+  `Initiate` names the space id in the clear, so a node in 45 spaces sent 45
+  space ids to every connected peer, and those exchanges retried on backoff
+  without end. In the multi-cell case the joining node now meets existing
+  members through its own first bootstrap poll (or mDNS), and the hello exchange
+  still introduces it to them without waiting for their poll. What is lost: two
+  nodes connected through another space, with no bootstrap server and no LAN
+  discovery, do not find each other in a newly joined space;
+- when a **discovery mechanism dials a peer for the space** (`Transport::dial`,
+  used by mDNS; added 2026-12-22);
 - when a **new URL appears in the peer store** (e.g. via bootstrap) with no access
   decision;
 - when an **incoming non-hello message from an ungranted URL is dropped** — the
@@ -200,7 +211,9 @@ Hello exchanges are initiated:
 - on **gossip initiation with no eligible peers** (per #263's AC);
 - on receiving an `Initiate` (respond path).
 
-Failed or unanswered exchanges retry on a backoff, and retry immediately when a
+Failed or unanswered exchanges retry on a backoff (changed 2026-12-22: once the
+backoff reaches its ceiling, only while the peer store still names the URL; a
+peer with no agent info in the space is then given up on), and retry immediately when a
 new agent info for that URL arrives (per #263: "the retry will happen when the
 unresponsive agent produces a new agent info").
 
