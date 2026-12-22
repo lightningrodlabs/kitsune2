@@ -4,7 +4,7 @@
 //! connections must still find each other: the mDNS bootstrap hears the
 //! other node's announcement and dials it, iroh's own address lookup turns
 //! that relay-only dial into a direct LAN path, and the hello access module
-//! picks the new connection up, exchanges proofs and stores agent infos.
+//! challenges the dialled peer, exchanges proofs and stores agent infos.
 //! The only observable this test asserts on is the last link of that chain:
 //! each peer store ends up holding the other node's agent.
 //!
@@ -24,7 +24,6 @@ use kitsune2_bootstrap_mdns::config::{
 };
 use kitsune2_core::Ed25519LocalAgent;
 use kitsune2_core::factories::CompositeBootstrapFactory;
-use kitsune2_gossip::{K2GossipConfig, K2GossipModConfig};
 use kitsune2_test_utils::noop_bootstrap::NoopBootstrapFactory;
 use kitsune2_test_utils::{enable_tracing, iter_check, space::TEST_SPACE_ID};
 use kitsune2_transport_iroh::config::{
@@ -104,22 +103,6 @@ async fn make_node(service_type: &str) -> Node {
                 relay_url: Some(UNREACHABLE_RELAY.to_string()),
                 enable_lan_discovery: true,
                 connect_timeout_s: 5,
-                ..Default::default()
-            },
-        })
-        .unwrap();
-
-    // On a bare kitsune2 node nothing enters the peer store when a
-    // connection opens, so it is gossip's "nobody to gossip with" report
-    // that makes the hello module challenge the freshly connected peer.
-    // Keep that report coming often enough for the test's patience.
-    builder
-        .config
-        .set_module_config(&K2GossipModConfig {
-            k2_gossip: K2GossipConfig {
-                initiate_interval_ms: 1000,
-                min_initiate_interval_ms: 100,
-                initiate_jitter_ms: 100,
                 ..Default::default()
             },
         })

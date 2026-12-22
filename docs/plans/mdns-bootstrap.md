@@ -56,7 +56,7 @@ about. So mDNS now only has to get a *connection* up. The chain is:
 
 ```
 mDNS record (spacefp, url)  ->  Transport::dial(url)  ->  preflight
-   ->  hello sweep / peer_updated  ->  proof exchange  ->  agent infos stored
+   ->  hello dial trigger / peer_updated  ->  proof exchange  ->  agent infos stored
 ```
 
 Nothing in this crate touches the peer store.
@@ -64,16 +64,23 @@ Nothing in this crate touches the peer store.
 ### Trigger for the hello exchange
 
 The hello module challenges a peer when a local agent joins, when a new
-URL appears in the peer store, when a message to or from an ungranted peer
-is dropped, and when gossip reports it found nobody to gossip with (a
-sweep over the peer store *and every connected peer*, floored at 5 s).
+URL appears in the peer store, when a peer is dialled for the space, when
+a message to or from an ungranted peer is dropped, and when gossip reports
+it found nobody to gossip with (a sweep over the peer store, floored at
+5 s).
 
 A connection that mDNS opens does not by itself put anything in the peer
-store unless the embedding application's preflight does, so on a bare
-kitsune2 node the sweep is what picks the new connection up. The e2e test
-therefore shortens gossip's initiate interval; an application whose
-preflight exchanges agent infos (Holochain's does) gets the faster
-`peer_updated` path for free.
+store unless the embedding application's preflight does. So
+`Transport::dial` tells the space it dialled for
+(`TxSpaceHandler::peer_dialed`), and the hello module challenges that
+peer. An application whose preflight exchanges agent infos (Holochain's
+does) also gets the `peer_updated` path.
+
+Changed 2026-12-22: the sweep used to include every connected peer, and
+that was what picked up an mDNS connection. Connections are shared by all
+spaces on a node, so that sweep sent a hello `Initiate`, which names the
+space id, to peers that were not in the space. See the "Triggers" section
+of `crates/core/src/factories/core_hello.rs`.
 
 ## Threat model
 
@@ -208,10 +215,10 @@ a relay.
 
 ## Follow-ups
 
-- A `peer_connect`-driven hello challenge, so that a bare kitsune2 node
-  does not depend on gossip's starvation sweep to start the proof
-  exchange after an mDNS dial. The e2e's shortened gossip interval is a
-  stand-in for this.
+- Done 2026-12-22: a dial-driven hello challenge
+  (`TxSpaceHandler::peer_dialed`), so a bare kitsune2 node does not depend
+  on gossip's starvation sweep to start the proof exchange after an mDNS
+  dial.
 
 ## Follow-on: bootstrap-server hardening
 

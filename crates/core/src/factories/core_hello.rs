@@ -75,25 +75,38 @@
 //! # Triggers
 //!
 //! An exchange is initiated when a local agent joins the space (toward every
-//! URL in the peer store and every connected peer), when a new URL appears in
-//! the peer store with no access decision, when a message to or from an
-//! ungranted peer is dropped by the enforcement path, and when gossip reports
-//! that an initiation found nobody to gossip with.
+//! URL in the peer store), when a new URL appears in the peer store with no
+//! access decision, when a discovery mechanism dials a peer for this space,
+//! when a message to or from an ungranted peer is dropped by the enforcement
+//! path, and when gossip reports that an initiation found nobody to gossip
+//! with (again toward every URL in the peer store).
 //!
-//! The third of those is what heals *asymmetric* access state: grant state is
+//! Every one of those names a peer this node has a reason to believe is in
+//! *this* space. A connection is not such a reason. The transport's
+//! connections are shared by every space on the node, so a peer may be
+//! connected only because it shares some other space. An `Initiate` carries
+//! the space id in the clear, so challenging connected peers would name every
+//! space this node is in to peers that are in none of them, and those
+//! exchanges could never complete. The spec did ask for the join trigger to
+//! reach connected peers; this module deliberately does not. The cost is that
+//! a peer already connected through another space is met in a new one only
+//! when one of the two learns the other's URL for that space, from bootstrap
+//! or another discovery mechanism, and not before.
+//!
+//! The drop trigger is what heals *asymmetric* access state: grant state is
 //! in-memory and restart-lossy, so without it a peer that forgot us would stay
 //! silently deaf until the next join. It fires in both directions — the spec
 //! describes only the incoming one, and the outgoing direction extends it,
 //! because a module that keeps sending to a peer whose grant we have lost is
 //! just as much of a dead end as one that keeps receiving. Which side forgot
-//! decides which direction sees the drop. The fourth heals the *symmetric*
-//! case,
-//! where both sides forgot at once and so neither sends anything to be
-//! dropped: the other three triggers are all event-driven, and in symmetric
-//! loss no event occurs. Gossip's initiate timer is the only thing still
-//! firing, and "nobody to gossip with" is exactly the symptom, so gossip
+//! decides which direction sees the drop. The starvation trigger heals the
+//! *symmetric* case, where both sides forgot at once and so neither sends
+//! anything to be dropped: the other triggers are all event-driven, and in
+//! symmetric loss no event occurs. Gossip's initiate timer is the only thing
+//! still firing, and "nobody to gossip with" is exactly the symptom, so gossip
 //! reports it through [`CoreHello::sweep`] rather than this module running a
-//! timer of its own.
+//! timer of its own. Losing a grant does not lose the peer's agent info, so
+//! the peer store still names the peers a sweep has to reach.
 //!
 //! Explicitly blocked peers never trigger an exchange, because the denylist
 //! always wins.
@@ -106,6 +119,11 @@
 //! [`CoreHelloConfig::retry_backoff_max_ms`]. A fresh agent info for a URL
 //! clears that backoff, so an unresponsive peer is retried as soon as it
 //! shows signs of life.
+//!
+//! Retries end. Once a peer's backoff has reached the ceiling, it is retried
+//! only while the peer store still names its URL. A peer that never answers
+//! and has no agent info in this space is forgotten, until a trigger names
+//! it again.
 
 mod protocol;
 pub use protocol::*;
@@ -374,9 +392,8 @@ impl CoreHello {
 
     /// Notify the module that a local agent joined the space.
     ///
-    /// This challenges every URL in the peer store and every connected peer,
-    /// which is what introduces this node to peers we are already connected
-    /// to but have never spoken to in this space.
+    /// This challenges every URL in the space's peer store. Connected peers
+    /// are not challenged: see the module documentation.
     pub fn notify_local_agent_join(&self) {
         let inner = self.inner.clone();
         tokio::task::spawn(async move {
@@ -409,6 +426,18 @@ impl CoreHello {
                 return;
             }
             inner.sweep().await;
+        });
+    }
+
+    /// Notify the module that a peer was dialled for this space.
+    ///
+    /// A discovery mechanism dials a peer because it found that peer under
+    /// this space, which makes the peer worth challenging even though nothing
+    /// about it is in the peer store yet.
+    pub fn notify_peer_dialed(&self, peer_url: Url) {
+        let inner = self.inner.clone();
+        tokio::task::spawn(async move {
+            inner.initiate(peer_url, false).await;
         });
     }
 
@@ -485,8 +514,11 @@ impl HelloInner {
         }
     }
 
-    /// Challenge every URL we know of: everyone in the peer store, and
-    /// everyone we hold a connection to.
+    /// Challenge every URL in this space's peer store.
+    ///
+    /// The peer store is the only source, because it is the only one that is
+    /// about this space. The transport's connected peers are not: see the
+    /// module documentation.
     ///
     /// [`HelloInner::initiate`] is what decides whom that actually reaches: a
     /// peer that is already granted, blocked, mid-exchange or waiting out a
@@ -494,38 +526,20 @@ impl HelloInner {
     async fn sweep(&self) {
         *self.last_sweep.lock().expect("poison") = Some(Instant::now());
 
-        let mut urls = std::collections::HashSet::new();
-
-        match self.peer_store.get_all().await {
-            Ok(infos) => {
-                urls.extend(infos.iter().filter_map(|i| i.url.clone()))
-            }
+        let urls: std::collections::HashSet<Url> = match self
+            .peer_store
+            .get_all()
+            .await
+        {
+            Ok(infos) => infos.iter().filter_map(|i| i.url.clone()).collect(),
             Err(err) => {
                 tracing::debug!(
                     ?err,
                     "Could not read the peer store to find peers to challenge"
                 );
-            }
-        }
-
-        // A transport is not obliged to be able to list its connections, and
-        // a node that cannot is still perfectly usable, so this is tolerated
-        // quietly.
-        match self.transport.upgrade() {
-            Some(transport) => match transport.get_connected_peers().await {
-                Ok(peers) => urls.extend(peers),
-                Err(err) => {
-                    tracing::debug!(
-                        ?err,
-                        "Could not list connected peers to challenge"
-                    );
-                }
-            },
-            None => {
-                tracing::debug!("Transport dropped, not challenging peers");
                 return;
             }
-        }
+        };
 
         for url in urls {
             self.initiate(url, false).await;
@@ -1095,6 +1109,12 @@ impl HelloInner {
 
     /// Expire exchanges that have run out of time, then retry the peers whose
     /// backoff has elapsed.
+    ///
+    /// A peer whose backoff has reached the ceiling is retried only while the
+    /// peer store still names it. An agent info is a peer's own claim to be
+    /// in this space, and it expires when the peer stops renewing it. A peer
+    /// with no such claim got here through a dial or a dropped message, and
+    /// either can name it again.
     async fn expire_and_retry(&self) {
         let timeout = self.config.exchange_timeout();
         let backoff_max = self.config.retry_backoff_max();
@@ -1132,7 +1152,10 @@ impl HelloInner {
                     // that the backoff accumulated so far survives the retry.
                     Some(at) if at <= now => {
                         entry.retry_after = None;
-                        retry.push(peer_url.clone());
+                        retry.push((
+                            peer_url.clone(),
+                            entry.backoff >= backoff_max,
+                        ));
                         true
                     }
                     Some(_) => true,
@@ -1143,7 +1166,40 @@ impl HelloInner {
             });
         }
 
-        for peer_url in retry {
+        // Only read the peer store when there is a peer to decide about.
+        let stored: Option<std::collections::HashSet<Url>> = if retry
+            .iter()
+            .any(|(_, at_ceiling)| *at_ceiling)
+        {
+            match self.peer_store.get_all().await {
+                Ok(infos) => {
+                    Some(infos.iter().filter_map(|i| i.url.clone()).collect())
+                }
+                Err(err) => {
+                    // Not knowing is not a reason to give up on a peer.
+                    tracing::debug!(
+                        ?err,
+                        "Could not read the peer store to decide which peers to keep retrying"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        for (peer_url, at_ceiling) in retry {
+            if at_ceiling
+                && let Some(stored) = &stored
+                && !stored.contains(&peer_url)
+            {
+                tracing::debug!(
+                    ?peer_url,
+                    "Giving up on a peer that never answered and that the peer store does not name"
+                );
+                self.forget(&peer_url);
+                continue;
+            }
             self.initiate(peer_url, false).await;
         }
     }

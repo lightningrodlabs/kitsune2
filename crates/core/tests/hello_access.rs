@@ -54,6 +54,131 @@ impl KitsuneHandler for TestKitsuneHandler {
     }
 }
 
+/// The module messages a node sent: destination, space and module id.
+type SentModuleMsgs = Arc<Mutex<Vec<(Url, SpaceId, String)>>>;
+
+/// A transport factory that wraps another and records the module messages
+/// its transport is asked to send.
+#[derive(Debug)]
+struct RecordingTransportFactory {
+    inner: DynTransportFactory,
+    sent: SentModuleMsgs,
+}
+
+impl TransportFactory for RecordingTransportFactory {
+    fn default_config(&self, config: &mut Config) -> K2Result<()> {
+        self.inner.default_config(config)
+    }
+
+    fn validate_config(&self, config: &Config) -> K2Result<()> {
+        self.inner.validate_config(config)
+    }
+
+    fn create(
+        &self,
+        builder: Arc<Builder>,
+        handler: DynTxHandler,
+    ) -> BoxFut<'static, K2Result<DynTransport>> {
+        let inner = self.inner.clone();
+        let sent = self.sent.clone();
+        Box::pin(async move {
+            let inner = inner.create(builder, handler).await?;
+            let out: DynTransport =
+                Arc::new(RecordingTransport { inner, sent });
+            Ok(out)
+        })
+    }
+}
+
+#[derive(Debug)]
+struct RecordingTransport {
+    inner: DynTransport,
+    sent: SentModuleMsgs,
+}
+
+impl Transport for RecordingTransport {
+    fn register_space_handler(
+        &self,
+        space_id: SpaceId,
+        handler: DynTxSpaceHandler,
+    ) -> Option<Url> {
+        self.inner.register_space_handler(space_id, handler)
+    }
+
+    fn register_module_handler(
+        &self,
+        space_id: SpaceId,
+        module: String,
+        handler: DynTxModuleHandler,
+    ) {
+        self.inner
+            .register_module_handler(space_id, module, handler)
+    }
+
+    fn disconnect(&self, peer: Url, reason: Option<String>) -> BoxFut<'_, ()> {
+        self.inner.disconnect(peer, reason)
+    }
+
+    fn send_space_notify(
+        &self,
+        peer: Url,
+        space_id: SpaceId,
+        data: Bytes,
+    ) -> BoxFut<'_, K2Result<()>> {
+        self.inner.send_space_notify(peer, space_id, data)
+    }
+
+    fn send_module(
+        &self,
+        peer: Url,
+        space_id: SpaceId,
+        module: String,
+        data: Bytes,
+    ) -> BoxFut<'_, K2Result<()>> {
+        self.sent.lock().unwrap().push((
+            peer.clone(),
+            space_id.clone(),
+            module.clone(),
+        ));
+        self.inner.send_module(peer, space_id, module, data)
+    }
+
+    fn dial(
+        &self,
+        space_id: SpaceId,
+        peer: Url,
+    ) -> BoxFut<'_, K2Result<DialOutcome>> {
+        self.inner.dial(space_id, peer)
+    }
+
+    fn get_connected_peers(&self) -> BoxFut<'_, K2Result<Vec<Url>>> {
+        self.inner.get_connected_peers()
+    }
+
+    fn unregister_space(&self, space_id: SpaceId) -> BoxFut<'_, ()> {
+        self.inner.unregister_space(space_id)
+    }
+
+    fn dump_network_stats(&self) -> BoxFut<'_, K2Result<ApiTransportStats>> {
+        self.inner.dump_network_stats()
+    }
+
+    fn configure_for_space(
+        &self,
+        space_id: SpaceId,
+        config: &Config,
+    ) -> BoxFut<'_, K2Result<()>> {
+        self.inner.configure_for_space(space_id, config)
+    }
+
+    fn unconfigure_for_space(
+        &self,
+        space_id: SpaceId,
+    ) -> BoxFut<'_, K2Result<()>> {
+        self.inner.unconfigure_for_space(space_id)
+    }
+}
+
 struct Node {
     kitsune: DynKitsune,
     received: Received,
@@ -68,12 +193,35 @@ impl Node {
 
     /// The same, with a gossip module of the test's choosing.
     async fn new_with_gossip(gossip: Option<DynGossipFactory>) -> Self {
+        Self::new_with(|builder| {
+            if let Some(gossip) = gossip {
+                builder.gossip = gossip;
+            }
+        })
+        .await
+    }
+
+    /// The same, with a gossip module that reports starvation and a transport
+    /// that records every module message this node sends.
+    async fn new_recording() -> (Self, SentModuleMsgs) {
+        let sent = SentModuleMsgs::default();
+        let node = Self::new_with(|builder| {
+            builder.gossip = Arc::new(StarvingGossipFactory);
+            builder.transport = Arc::new(RecordingTransportFactory {
+                inner: builder.transport.clone(),
+                sent: sent.clone(),
+            });
+        })
+        .await;
+        (node, sent)
+    }
+
+    /// The same, with the builder changed by the test.
+    async fn new_with(customize: impl FnOnce(&mut Builder)) -> Self {
         static ID: AtomicU64 = AtomicU64::new(0);
 
         let mut builder = default_test_builder();
-        if let Some(gossip) = gossip {
-            builder.gossip = gossip;
-        }
+        customize(&mut builder);
         let builder = builder.with_default_config().unwrap();
         builder
             .config
@@ -230,9 +378,11 @@ async fn notify_arrives(
 ///
 /// Two nodes are already connected because they share a space. One joins a
 /// second space, then the other joins it too, over the connection that
-/// already exists. No preflight runs again and no bootstrap can help, so
-/// without the hello exchange the second node would be invisible to the first
-/// until a bootstrap poll that here would never come.
+/// already exists. No preflight runs again. The second node learns of the
+/// first the way a joining node does, from its own first bootstrap poll, and
+/// the hello exchange that follows is what tells the first node about the
+/// second. Without it the second node would be invisible to the first until
+/// the first node's next bootstrap poll, which here would never come.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_joining_a_second_space_is_introduced_over_the_existing_connection()
  {
@@ -253,11 +403,13 @@ async fn a_peer_joining_a_second_space_is_introduced_over_the_existing_connectio
     assert!(notify_arrives(&a1, &url2, &n2, &SPACE_A, b"space-a").await);
 
     // Node 1 joins space B first. Node 2 is connected but has not joined
-    // space B, so the challenge node 1 sends it goes nowhere.
+    // space B, so node 1 has nobody to challenge and says nothing to it.
     let (b1, agent_b1) = n1.join(SPACE_B, None).await;
 
-    // Node 2 joins space B afterwards, over the existing connection.
+    // Node 2 joins space B afterwards, and is handed node 1's agent info, as
+    // its first bootstrap poll would hand it. Node 1 is told nothing.
     let (b2, agent_b2) = n2.join(SPACE_B, None).await;
+    introduce(&b1, &agent_b1, &b2).await;
 
     // The hello exchange introduces them to each other in space B.
     iter_check!(15_000, 10, {
@@ -266,8 +418,8 @@ async fn a_peer_joining_a_second_space_is_introduced_over_the_existing_connectio
         }
     });
 
-    // Each side learned the other's space B agent info from the exchange
-    // itself, not from bootstrap, which is isolated per node here.
+    // Node 1 learned node 2's space B agent info from the exchange itself,
+    // not from bootstrap, which is isolated per node here.
     iter_check!(5000, 10, {
         if b1
             .peer_store()
@@ -289,6 +441,49 @@ async fn a_peer_joining_a_second_space_is_introduced_over_the_existing_connectio
     // And traffic flows in space B, in both directions.
     assert!(notify_arrives(&b1, &url2, &n2, &SPACE_B, b"space-b-1").await);
     assert!(notify_arrives(&b2, &url1, &n1, &SPACE_B, b"space-b-2").await);
+}
+
+/// A connection is not evidence of membership. Two nodes that share one space
+/// are connected, and the transport's connection list is the same for every
+/// space, so a node that challenged its connected peers would name every
+/// space it is in to peers that are in none of them. Neither the join trigger
+/// nor the starvation sweep may do that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connected_peer_is_not_challenged_for_a_space_it_does_not_share() {
+    enable_tracing();
+
+    let (n1, sent) = Node::new_recording().await;
+    let n2 = Node::new().await;
+
+    // Both nodes are members of space A, granted and connected there.
+    let (a1, agent_a1) = n1.join(SPACE_A, None).await;
+    let (a2, agent_a2) = n2.join(SPACE_A, None).await;
+    let url2 = url_of(&a2).await;
+    introduce_and_await_grants(&a1, &agent_a1, &a2, &agent_a2).await;
+    assert!(notify_arrives(&a1, &url2, &n2, &SPACE_A, b"space-a").await);
+
+    // Only node 1 joins space B. Its gossip reports starvation every 200ms,
+    // so both the join trigger and a starvation sweep run in this window.
+    let (_b1, _agent_b1) = n1.join(SPACE_B, None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+    let sent = sent.lock().unwrap().clone();
+    assert!(
+        sent.iter().any(|(peer, space, module)| peer == &url2
+            && space == &SPACE_A
+            && module == HELLO_MOD_NAME),
+        "the recorder must have seen the space A exchange"
+    );
+    let unshared: Vec<_> = sent
+        .iter()
+        .filter(|(_, space, module)| {
+            space == &SPACE_B && module == HELLO_MOD_NAME
+        })
+        .collect();
+    assert!(
+        unshared.is_empty(),
+        "hello messages were sent for a space the peer is not in: {unshared:?}"
+    );
 }
 
 /// A peer that cannot prove knowledge of the space secret is never granted,
@@ -319,7 +514,11 @@ async fn a_peer_with_the_wrong_secret_is_never_granted_and_learns_nothing() {
         .join(SPACE_B, Some(with_secret(b"a-guess-at-the-secret")))
         .await;
 
-    // Give the exchange every chance to run and fail, in both directions.
+    // The member hears of the outsider, as it would from a bootstrap server
+    // that anyone can post a self-issued agent info to, and challenges it.
+    introduce(&b3, &agent_b3, &b1).await;
+
+    // Give the exchange every chance to run and fail.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
     assert!(
@@ -328,7 +527,7 @@ async fn a_peer_with_the_wrong_secret_is_never_granted_and_learns_nothing() {
     );
     assert!(!is_granted(&b3, &url1));
 
-    // Critically, no space B agent info was disclosed in either direction.
+    // Critically, the member disclosed no space B agent info.
     assert!(
         b3.peer_store()
             .get(agent_b1.clone())
@@ -337,20 +536,23 @@ async fn a_peer_with_the_wrong_secret_is_never_granted_and_learns_nothing() {
             .is_none(),
         "an ungranted peer must never be told who the members are"
     );
-    assert!(
-        b1.peer_store()
-            .get(agent_b3.clone())
-            .await
-            .unwrap()
-            .is_none()
-    );
 
-    // And no traffic flows, in either direction.
+    // And no traffic flows, in either direction. The outsider's dropped
+    // message makes it challenge the member in turn, which fails the same
+    // way.
     assert!(!notify_arrives(&b3, &url1, &n1, &SPACE_B, b"from-outsider").await);
     assert!(!notify_arrives(&b1, &url3, &n3, &SPACE_B, b"to-outsider").await);
 
     // The open space they do share is unaffected.
     assert!(notify_arrives(&a1, &url3, &n3, &SPACE_A, b"space-a-again").await);
+    assert!(!is_granted(&b1, &url3) && !is_granted(&b3, &url1));
+    assert!(
+        b3.peer_store()
+            .get(agent_b1.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Blocking beats proving: a peer that completed a hello exchange stops being
@@ -370,8 +572,9 @@ async fn blocking_a_granted_peer_stops_its_traffic() {
     assert!(notify_arrives(&a1, &url2, &n2, &SPACE_A, b"space-a").await);
 
     // Both join a second space and grant each other through a hello exchange.
-    let (b1, _agent_b1) = n1.join(SPACE_B, None).await;
+    let (b1, agent_b1) = n1.join(SPACE_B, None).await;
     let (b2, agent_b2) = n2.join(SPACE_B, None).await;
+    introduce(&b1, &agent_b1, &b2).await;
     iter_check!(15_000, 10, {
         if is_granted(&b1, &url2) && is_granted(&b2, &url1) {
             break;
@@ -467,8 +670,9 @@ async fn a_dropped_message_from_a_forgotten_peer_heals_the_pair() {
     introduce_and_await_grants(&a1, &agent_a1, &a2, &agent_a2).await;
     assert!(notify_arrives(&a1, &url2, &n2, &SPACE_A, b"space-a").await);
 
-    let (b1, _agent_b1) = n1.join(SPACE_B, None).await;
+    let (b1, agent_b1) = n1.join(SPACE_B, None).await;
     let (b2, _agent_b2) = n2.join(SPACE_B, None).await;
+    introduce(&b1, &agent_b1, &b2).await;
     iter_check!(15_000, 10, {
         if is_granted(&b1, &url2) && is_granted(&b2, &url1) {
             break;

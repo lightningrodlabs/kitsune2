@@ -181,10 +181,9 @@ KITSUNE2_LAN_TEST=1 cargo test -p kitsune2 --features mdns --test mdns_lan
 
 ## Follow-ups
 
-- A `peer_connect`-driven hello challenge. A bare kitsune2 node puts
-  nothing in the peer store when an mDNS dial lands, so today the hello
-  exchange waits for gossip's starvation sweep; challenging on connect
-  would make LAN discovery independent of gossip's timing.
+- None open. A bare kitsune2 node puts nothing in the peer store when an
+  mDNS dial lands, so the transport reports each dial to the space it was
+  made for, and the hello module challenges the dialled peer.
 
 ## Non-goals
 

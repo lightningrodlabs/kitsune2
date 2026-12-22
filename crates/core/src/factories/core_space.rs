@@ -507,6 +507,13 @@ impl TxSpaceHandler for TxHandlerTranslator {
         core_space.hello.notify_ungranted_message_dropped(peer);
     }
 
+    fn peer_dialed(&self, peer: Url) {
+        let Some(core_space) = self.1.upgrade() else {
+            return;
+        };
+        core_space.hello.notify_peer_dialed(peer);
+    }
+
     fn has_local_agents(&self) -> BoxFut<'_, K2Result<bool>> {
         Box::pin(async move {
             let core_space = self
@@ -749,11 +756,9 @@ impl Space for CoreSpace {
             // trigger the update
             local_agent.invoke_cb();
 
-            // Introduce ourselves in this space to everyone we can reach.
-            // This is the case a peer store insert never fires for: two nodes
-            // that are already connected because they share another space,
-            // where the connection long predates this join and no preflight
-            // will run again.
+            // Introduce ourselves to everyone already in this space's peer
+            // store. Those peers were stored before there was a local agent
+            // to introduce, so no peer store insert will fire for them again.
             self.hello.notify_local_agent_join();
 
             Ok(())

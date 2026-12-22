@@ -457,12 +457,26 @@ fn check_peer_access(
     let space_handler =
         space_map.lock().expect("poisoned").get(space_id).cloned();
     let Some(space_handler) = space_handler else {
-        tracing::error!(
-            ?space_id,
-            ?peer_url,
-            ?module_id,
-            "No space handler found. Message will be dropped."
-        );
+        // An incoming access module message for a space this node is not in
+        // is not a fault here and nothing a user can act on. Nodes that
+        // predate the per-space challenge sources challenge every connected
+        // peer for every space they are in, and a peer can also hold a stale
+        // url for a space this node has left.
+        if !outgoing && module_id.as_deref() == Some(HELLO_MOD_NAME) {
+            tracing::debug!(
+                ?space_id,
+                ?peer_url,
+                ?module_id,
+                "No space handler found for an access module message. Message will be dropped."
+            );
+        } else {
+            tracing::error!(
+                ?space_id,
+                ?peer_url,
+                ?module_id,
+                "No space handler found. Message will be dropped."
+            );
+        }
         return Ok(AccessOutcome::Blocked);
     };
 
@@ -1059,7 +1073,8 @@ impl Transport for DefaultTransport {
                     return Ok(DialOutcome::Blocked);
                 }
             }
-            self.imp.dial(peer_url).await?;
+            self.imp.dial(peer_url.clone()).await?;
+            handler.peer_dialed(peer_url);
             Ok(DialOutcome::Connected)
         })
     }
@@ -1269,6 +1284,18 @@ pub trait TxSpaceHandler: TxBaseHandler {
     ///
     /// The default implementation does nothing.
     fn ungranted_message_dropped(&self, peer: Url) {
+        drop(peer);
+    }
+
+    /// Notify the space that a peer was dialled for it with
+    /// [`Transport::dial`], and that the connection is open.
+    ///
+    /// This is fire-and-forget. A dial is made by a discovery mechanism that
+    /// found the peer under this space, so it gives the access module a peer
+    /// to challenge that nothing else has named yet.
+    ///
+    /// The default implementation does nothing.
+    fn peer_dialed(&self, peer: Url) {
         drop(peer);
     }
 
