@@ -76,7 +76,7 @@ jobs:
     needs: fmt
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
       fail-fast: false
 
     runs-on: ${{ matrix.os }}
@@ -111,6 +111,52 @@ jobs:
         uses: jwlawson/actions-setup-cmake@v2
         with:
           cmake-version: '3.31.x'
+
+      - name: Test
+        env:
+          RUST_LOG: info
+        run: cargo make test
+
+      - name: Examples
+        run: cargo run --example schema --features schema
+
+  # GitHub's hosted macOS runners repeatedly had no capacity for this
+  # organization and left the job queued, so macOS runs on the organization's
+  # own Apple Silicon runner. The runner needs rustup and the Xcode command
+  # line tools.
+  #
+  # A self-hosted runner executes whatever the pull request contains, so this
+  # job is skipped for pull requests from forks.
+  test-macos:
+    needs: fmt
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Go Toolchain
+        uses: actions/setup-go@v7
+        with:
+          go-version: '=1.24.6'
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-make@0.37.24
+
+      # we cannot use cmake 4 until openssl-src is updated
+      - name: cmake
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: '3.31.x'
+
+      # The runner keeps its build directory between runs, which stands in
+      # for a saved cache. It is outside the checkout, because
+      # actions/checkout's clean step deletes target/.
+      - name: Persistent build directory
+        run: echo "CARGO_TARGET_DIR=$HOME/.cache/kitsune2-ci/target" >> "$GITHUB_ENV"
 
       - name: Test
         env:
@@ -168,7 +214,7 @@ jobs:
     needs: fmt
     strategy:
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
       fail-fast: false
 
     runs-on: ${{ matrix.os }}
@@ -205,11 +251,6 @@ jobs:
       - name: Build
         run: docker buildx build -f docker/kitsune2_test_auth_hook_server/Dockerfile .
 
-  changelog-preview-comment:
-      name: Add comment of changelog preview
-      if: github.event_name == 'pull_request'
-      uses: holochain/actions/.github/workflows/changelog-preview-comment.yml@v1.18.0
-
   ci_pass:
     if: ${{ always() }}
     runs-on: "ubuntu-latest"
@@ -218,6 +259,7 @@ jobs:
       - clippy
       - doc-check
       - test
+      - test-macos
       - test-windows
       - nix-build
     steps:
@@ -225,3 +267,5 @@ jobs:
         uses: re-actors/alls-green@release/v1
         with:
           jobs: ${{ toJSON(needs) }}
+          # Skipped for pull requests from forks.
+          allowed-skips: test-macos
