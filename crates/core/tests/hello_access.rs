@@ -446,8 +446,7 @@ async fn a_peer_joining_a_second_space_is_introduced_over_the_existing_connectio
 /// A connection is not evidence of membership. Two nodes that share one space
 /// are connected, and the transport's connection list is the same for every
 /// space, so a node that challenged its connected peers would name every
-/// space it is in to peers that are in none of them. Neither the join trigger
-/// nor the starvation sweep may do that.
+/// space it is in to peers that are in none of them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connected_peer_is_not_challenged_for_a_space_it_does_not_share() {
     enable_tracing();
@@ -462,8 +461,9 @@ async fn a_connected_peer_is_not_challenged_for_a_space_it_does_not_share() {
     introduce_and_await_grants(&a1, &agent_a1, &a2, &agent_a2).await;
     assert!(notify_arrives(&a1, &url2, &n2, &SPACE_A, b"space-a").await);
 
-    // Only node 1 joins space B. Its gossip reports starvation every 200ms,
-    // so both the join trigger and a starvation sweep run in this window.
+    // Only node 1 joins space B, and the join trigger sweeps. The starvation
+    // reports that follow run the same sweep, but the sweep's minimum
+    // interval refuses them in this window.
     let (_b1, _agent_b1) = n1.join(SPACE_B, None).await;
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 
@@ -484,6 +484,38 @@ async fn a_connected_peer_is_not_challenged_for_a_space_it_does_not_share() {
         unshared.is_empty(),
         "hello messages were sent for a space the peer is not in: {unshared:?}"
     );
+}
+
+/// A peer that discovery dials for a space is challenged, with nothing about
+/// it in the peer store. This crosses the production wiring: the transport
+/// reports the dial to the space, and the space hands it to the hello module.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_dialed_for_a_space_is_challenged_and_granted() {
+    enable_tracing();
+
+    let n1 = Node::new().await;
+    let n2 = Node::new().await;
+    let (a1, _agent_a1) = n1.join(SPACE_A, None).await;
+    let (a2, _agent_a2) = n2.join(SPACE_A, None).await;
+    let url1 = url_of(&a1).await;
+    let url2 = url_of(&a2).await;
+    assert!(!is_granted(&a1, &url2) && !is_granted(&a2, &url1));
+
+    let outcome = n1
+        .kitsune
+        .transport()
+        .await
+        .unwrap()
+        .dial(SPACE_A, url2.clone())
+        .await
+        .unwrap();
+    assert_eq!(outcome, DialOutcome::Connected);
+
+    iter_check!(15_000, 10, {
+        if is_granted(&a1, &url2) && is_granted(&a2, &url1) {
+            break;
+        }
+    });
 }
 
 /// A peer that cannot prove knowledge of the space secret is never granted,

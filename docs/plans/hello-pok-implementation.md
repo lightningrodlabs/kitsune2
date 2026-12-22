@@ -156,6 +156,8 @@ concatenation would collide must produce different transcripts).
    - Triggers per design doc §4:
      - a peer-store listener (reuse `register_peer_update_listener`) challenging
        new URLs with no decision;
+     - **Deviation, 2026-12-22:** the next item no longer holds. The join
+       hook challenges the peer store only; see `hello-pok-access.md` §4.
      - a hook called on `local_agent_join` (wire from `core_space.rs`) that
        challenges all URLs in the peer store and all transport-connected peers
        (`get_connected_peers`). The hello module must **tolerate

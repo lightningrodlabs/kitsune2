@@ -211,7 +211,9 @@ Hello exchanges are initiated:
 - on **gossip initiation with no eligible peers** (per #263's AC);
 - on receiving an `Initiate` (respond path).
 
-Failed or unanswered exchanges retry on a backoff, and retry immediately when a
+Failed or unanswered exchanges retry on a backoff (changed 2026-12-22: once the
+backoff reaches its ceiling, only while the peer store still names the URL; a
+peer with no agent info in the space is then given up on), and retry immediately when a
 new agent info for that URL arrives (per #263: "the retry will happen when the
 unresponsive agent produces a new agent info").
 

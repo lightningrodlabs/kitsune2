@@ -123,7 +123,8 @@
 //! Retries end. Once a peer's backoff has reached the ceiling, it is retried
 //! only while the peer store still names its URL. A peer that never answers
 //! and has no agent info in this space is forgotten, until a trigger names
-//! it again.
+//! it again. With the default config that is four attempts over about eight
+//! minutes.
 
 mod protocol;
 pub use protocol::*;
@@ -178,15 +179,24 @@ mod config {
 
         /// The ceiling in millis for the doubling retry backoff.
         ///
+        /// A peer the peer store does not name is given up on when its
+        /// backoff reaches this ceiling. If this is not greater than
+        /// [`retry_backoff_min_ms`](Self::retry_backoff_min_ms), that is
+        /// after a single attempt.
+        ///
         /// Default: 5m.
         #[cfg_attr(feature = "schema", schemars(default))]
         pub retry_backoff_max_ms: u32,
 
         /// The most exchanges that may be in flight at once.
         ///
-        /// This bounds the state an attacker can make us hold. Triggers that
-        /// arrive while the limit is reached are dropped rather than queued;
-        /// the peers they name are challenged again by a later trigger.
+        /// This bounds the state an attacker can make us hold. A trigger a
+        /// peer can cause, such as a dropped message, is dropped rather than
+        /// queued while the limit is reached; the peer it names is challenged
+        /// again by a later trigger. A dialled peer and a peer due for a
+        /// retry are queued behind the minimum backoff, because nothing
+        /// would name them again. Neither can be caused from outside for a
+        /// peer this node holds no state for.
         ///
         /// Default: 32.
         #[cfg_attr(feature = "schema", schemars(default))]
@@ -437,7 +447,7 @@ impl CoreHello {
     pub fn notify_peer_dialed(&self, peer_url: Url) {
         let inner = self.inner.clone();
         tokio::task::spawn(async move {
-            inner.initiate(peer_url, false).await;
+            inner.initiate_or_queue(peer_url, false, true).await;
         });
     }
 
@@ -572,6 +582,18 @@ impl HelloInner {
     /// `clear_backoff` abandons any retry backoff for this peer first, which
     /// is what a fresh agent info for the peer means.
     async fn initiate(&self, peer_url: Url, clear_backoff: bool) {
+        self.initiate_or_queue(peer_url, clear_backoff, false).await
+    }
+
+    /// [`HelloInner::initiate`], with a choice of what happens when every
+    /// exchange slot is taken: `queue_at_cap` keeps the peer and tries again
+    /// after the minimum backoff, where otherwise the trigger is dropped.
+    async fn initiate_or_queue(
+        &self,
+        peer_url: Url,
+        clear_backoff: bool,
+        queue_at_cap: bool,
+    ) {
         let Some(our_url) = (self.current_url)() else {
             tracing::debug!(
                 ?peer_url,
@@ -654,7 +676,10 @@ impl HelloInner {
                     ?peer_url,
                     "Not challenging a peer, too many exchanges are in flight"
                 );
-                if entry.is_idle() {
+                if queue_at_cap {
+                    entry.retry_after =
+                        Some(now + self.config.retry_backoff_min());
+                } else if entry.is_idle() {
                     state.remove(&peer_url);
                 }
                 return;
@@ -1197,10 +1222,15 @@ impl HelloInner {
                     ?peer_url,
                     "Giving up on a peer that never answered and that the peer store does not name"
                 );
-                self.forget(&peer_url);
+                // Only if nothing happened to the peer while the peer store
+                // was being read: an exchange may have started since.
+                let mut state = self.state.lock().expect("poison");
+                if state.get(&peer_url).is_some_and(PeerExchange::is_idle) {
+                    state.remove(&peer_url);
+                }
                 continue;
             }
-            self.initiate(peer_url, false).await;
+            self.initiate_or_queue(peer_url, false, true).await;
         }
     }
 

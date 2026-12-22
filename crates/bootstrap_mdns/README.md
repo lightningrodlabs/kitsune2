@@ -183,7 +183,10 @@ KITSUNE2_LAN_TEST=1 cargo test -p kitsune2 --features mdns --test mdns_lan
 
 - None open. A bare kitsune2 node puts nothing in the peer store when an
   mDNS dial lands, so the transport reports each dial to the space it was
-  made for, and the hello module challenges the dialled peer.
+  made for, and the hello module challenges the dialled peer. For that to
+  reach every announced peer, a peer the transport already holds a
+  connection to is still dialled once by each space that hears it
+  announced.
 
 ## Non-goals
 

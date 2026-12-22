@@ -685,6 +685,35 @@ async fn concurrent_exchanges_are_capped() {
     assert_eq!(a.hello.inner.state.lock().unwrap().len(), 2);
 }
 
+/// A dialled peer that finds every exchange slot taken is challenged once a
+/// slot frees. Discovery does not dial a connected peer again, so nothing
+/// else would name it a second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialed_peer_that_hits_the_cap_is_challenged_later() {
+    let config = CoreHelloConfig {
+        exchange_timeout_ms: 40,
+        retry_backoff_min_ms: 20,
+        retry_backoff_max_ms: 60_000,
+        max_concurrent_exchanges: 1,
+    };
+    let a =
+        Node::new_with(URL_A, CoreSpaceSecretConfig::default(), config).await;
+    let busy_url = Url::from_str(URL_B).unwrap();
+    let dialed_url = Url::from_str(URL_C).unwrap();
+
+    // The one slot is taken.
+    a.hello.inner.initiate(busy_url.clone(), false).await;
+    assert_eq!(a.transport.take().len(), 1);
+
+    a.hello.notify_peer_dialed(dialed_url.clone());
+
+    kitsune2_test_utils::iter_check!(5000, 10, {
+        if a.transport.take().iter().any(|(url, _)| url == &dialed_url) {
+            break;
+        }
+    });
+}
+
 /// An explicitly blocked peer is never challenged and never answered, even
 /// though it could prove knowledge of the secret. The denylist always wins.
 #[tokio::test(flavor = "multi_thread")]
